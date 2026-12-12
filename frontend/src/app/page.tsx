@@ -3,6 +3,12 @@
 // Single-page real-time sector capital-flow dashboard.
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { activeCodes, setCodes, WatchToolbar, type Watchlist } from './sector-watchlist'
+import { MainFlowChart } from './main-flow-chart'
+import {
+  displayName, formatTime, formatYi, tradingAxisLabel, tradingTimeOffset,
+  FULL_SESSION_SECONDS, NEGATIVE, NEUTRAL, POSITIVE,
+} from './flow-format'
 import type {
   BarSeriesOption,
   ECharts,
@@ -203,6 +209,7 @@ type HistoryData = {
 }
 
 type SocketMessage =
+  | { type: 'watchlist'; data: Watchlist }
   | { type: 'snapshot'; data: { selection: Selection[]; flows: Flow[]; status: ServiceStatus } }
   | { type: 'update'; data: { source_time: number; received_at: string; complete: boolean; flows: Flow[] } }
   | { type: 'status' | 'heartbeat'; data: ServiceStatus }
@@ -234,57 +241,6 @@ const DETAIL_METRICS = [
 ] as const
 
 const DETAIL_PAGE_SIZE = 6
-
-const POSITIVE = '#c9363e'
-const NEGATIVE = '#16865b'
-const NEUTRAL = '#64748b'
-const MORNING_START_SECONDS = 9 * 3600 + 30 * 60
-const MORNING_END_SECONDS = 11 * 3600 + 30 * 60
-const AFTERNOON_START_SECONDS = 13 * 3600
-const AFTERNOON_END_SECONDS = 15 * 3600
-const HALF_DAY_SECONDS = 2 * 3600
-const FULL_SESSION_SECONDS = 4 * 3600
-const MAIN_LABEL_ANCHOR_SECONDS = FULL_SESSION_SECONDS + 20 * 60
-
-const timeFormatter = new Intl.DateTimeFormat('zh-CN', {
-  timeZone: 'Asia/Shanghai',
-  hour: '2-digit',
-  minute: '2-digit',
-  second: '2-digit',
-  hour12: false,
-})
-
-function formatTime(timestamp?: number | null): string {
-  if (!timestamp) return '--:--:--'
-  return timeFormatter.format(new Date(timestamp * 1000))
-}
-
-function tradingTimeOffset(timestamp: number): number | null {
-  // China Standard Time has no daylight-saving transition. Shift to CST and
-  // read with UTC getters so the chart behaves identically in every browser.
-  const cst = new Date((timestamp + 8 * 3600) * 1000)
-  const seconds = cst.getUTCHours() * 3600
-    + cst.getUTCMinutes() * 60
-    + cst.getUTCSeconds()
-  if (seconds >= MORNING_START_SECONDS && seconds <= MORNING_END_SECONDS) {
-    return seconds - MORNING_START_SECONDS
-  }
-  if (seconds >= AFTERNOON_START_SECONDS && seconds <= AFTERNOON_END_SECONDS) {
-    return HALF_DAY_SECONDS + seconds - AFTERNOON_START_SECONDS
-  }
-  return null
-}
-
-function tradingAxisLabel(value: number): string {
-  const offset = Math.round(value)
-  if (offset === HALF_DAY_SECONDS) return '11:30/13:00'
-  const seconds = offset < HALF_DAY_SECONDS
-    ? MORNING_START_SECONDS + offset
-    : AFTERNOON_START_SECONDS + offset - HALF_DAY_SECONDS
-  const hour = Math.floor(seconds / 3600)
-  const minute = Math.floor((seconds % 3600) / 60)
-  return `${String(hour).padStart(2, '0')}:${String(minute).padStart(2, '0')}`
-}
 
 function spreadEndpointLabels(
   entries: Array<{ key: string; desired: number }>,
@@ -322,14 +278,6 @@ function spreadEndpointLabels(
 function chartAmount(value: unknown): number {
   if (Array.isArray(value)) return Number(value[1] ?? 0)
   return Number(value ?? 0)
-}
-
-function formatYi(value: number, digits = 2): string {
-  return `${value >= 0 ? '+' : ''}${(value / 1e8).toFixed(digits)}亿`
-}
-
-function displayName(value: string): string {
-  return value.replace(/(?:Ⅱ|II|ii)$/u, '')
 }
 
 function socketUrl(): string {
@@ -1000,9 +948,6 @@ function DailySectorChart({ sector }: { sector: DailySectorSeries }) {
 }
 
 export default function SectorFlowPage() {
-  const chartContainer = useRef<HTMLDivElement | null>(null)
-  const chartRef = useRef<ECharts | null>(null)
-  const chartOptionRef = useRef<EChartsOption>({})
   const socketRef = useRef<WebSocket | null>(null)
   const stockSocketRef = useRef<WebSocket | null>(null)
   const reconnectTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
@@ -1141,15 +1086,24 @@ export default function SectorFlowPage() {
     setStockWatchlist((current) => current?.filter((stock) => stock.quote_id !== quoteId) ?? null)
   }
 
+  const [watch, setWatch] = useState<Watchlist | null>(null)
+  const [watchError, setWatchError] = useState<string | null>(null)
+  const [saving, setSaving] = useState(false)
+  const watchVersion = useRef(-1)
+  const watchDate = useRef('')
+  const historyRequest = useRef(0)
+
   const fetchHistory = useCallback(async () => {
+    const request = ++historyRequest.current
     try {
-      const response = await fetch('/api/finance/sector-flow/history?top=30', {
+      const response = await fetch('/api/finance/sector-flow/history?watchlist=true', {
         cache: 'no-store',
       })
       const payload = await response.json()
       if (!response.ok || payload.code !== 200 || !payload.data) {
         throw new Error(payload.msg || '历史数据加载失败')
       }
+      if (request !== historyRequest.current) return
       setHistory(payload.data as HistoryData)
       latestFlowsRef.current = (payload.data as HistoryData).latest
       setDetailPages({})
@@ -1158,11 +1112,60 @@ export default function SectorFlowPage() {
       setDailyError(null)
       setLoadError(null)
     } catch (error) {
+      if (request !== historyRequest.current) return
       setLoadError(error instanceof Error ? error.message : '历史数据加载失败')
     } finally {
-      setLoading(false)
+      if (request === historyRequest.current) setLoading(false)
     }
   }, [])
+
+  const applyWatch = useCallback((next: Watchlist) => {
+    if (next.revision < watchVersion.current) return
+    setWatch(next)
+    if (next.revision === watchVersion.current && next.updated === watchDate.current) return
+    watchDate.current = next.updated
+    watchVersion.current = next.revision
+    setDetailPage(1)
+    setDailyPage(1)
+    setDetailPages({})
+    setDailyPages({})
+    void fetchHistory()
+  }, [fetchHistory])
+
+  const loadWatch = useCallback(async () => {
+    try {
+      const response = await fetch('/api/finance/sector-flow/watchlist', { cache: 'no-store' })
+      const payload = await response.json()
+      if (!response.ok || payload.code !== 200) throw new Error(payload.msg || '行业目录加载失败')
+      applyWatch(payload.data)
+      setWatchError(null)
+    } catch (error) {
+      setWatchError(error instanceof Error ? error.message : '行业目录加载失败')
+    }
+  }, [applyWatch])
+
+  async function saveWatch(next: Watchlist) {
+    if (saving) return false
+    setSaving(true)
+    setWatchError(null)
+    try {
+      const { groups, active, excluded, revision } = next
+      const response = await fetch('/api/finance/sector-flow/watchlist', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ groups, active, excluded, revision }),
+      })
+      const payload = await response.json()
+      if (!response.ok || payload.code !== 200) throw new Error(payload.msg || '自选保存失败，请检查分组设置')
+      applyWatch(payload.data)
+      return true
+    } catch (error) {
+      setWatchError(error instanceof Error ? error.message : '自选保存失败')
+      return false
+    } finally {
+      setSaving(false)
+    }
+  }
 
   const flashUpdatedEndpoints = useCallback((flows: Flow[]) => {
     setFlashingEndpoints(new Set(flows.map((flow) => flow.sector_code)))
@@ -1179,13 +1182,18 @@ export default function SectorFlowPage() {
     socketRef.current = socket
 
     socket.onopen = () => {
+      if (reconnectAttempts.current > 0) {
+        void loadWatch()
+        void fetchHistory()
+      }
       reconnectAttempts.current = 0
-      void fetchHistory()
     }
     socket.onmessage = (event) => {
       try {
         const message = JSON.parse(event.data) as SocketMessage
-        if (message.type === 'snapshot') {
+        if (message.type === 'watchlist') {
+          applyWatch(message.data)
+        } else if (message.type === 'snapshot') {
           setDetailPages((pages) => Object.fromEntries(
             Object.entries(pages).map(([page, data]) => [page, mergeDetailHistoryPage(data, message.data.flows)]),
           ))
@@ -1224,10 +1232,11 @@ export default function SectorFlowPage() {
       reconnectTimer.current = setTimeout(connectSocket, delay)
     }
     socket.onerror = () => socket.close()
-  }, [fetchHistory, flashUpdatedEndpoints])
+  }, [fetchHistory, flashUpdatedEndpoints, applyWatch, loadWatch])
 
   useEffect(() => {
     void fetchHistory()
+    void loadWatch()
     connectSocket()
     return () => {
       if (reconnectTimer.current) clearTimeout(reconnectTimer.current)
@@ -1239,7 +1248,7 @@ export default function SectorFlowPage() {
         socket.close()
       }
     }
-  }, [connectSocket, fetchHistory])
+  }, [connectSocket, fetchHistory, loadWatch])
 
   useEffect(() => {
     latestFlowsRef.current = history.latest
@@ -1252,7 +1261,7 @@ export default function SectorFlowPage() {
     setDetailLoadingPage(requestedPage)
     setDetailError(null)
 
-    void fetch(`/api/finance/sector-flow/detail-history?page=${requestedPage}`, {
+    void fetch(`/api/finance/sector-flow/detail-history?watchlist=true&page=${requestedPage}`, {
       cache: 'no-store',
       signal: controller.signal,
     })
@@ -1261,6 +1270,7 @@ export default function SectorFlowPage() {
         if (!response.ok || payload.code !== 200 || !payload.data) {
           throw new Error(payload.msg || '行业细分历史加载失败')
         }
+        if (controller.signal.aborted) return
         const data = mergeDetailHistoryPage(
           payload.data as DetailHistoryPage,
           latestFlowsRef.current,
@@ -1288,7 +1298,7 @@ export default function SectorFlowPage() {
     setDailyError(null)
 
     void fetch(
-      `/api/finance/sector-flow/daily-history?top=30&days=30&page=${requestedPage}`,
+      `/api/finance/sector-flow/daily-history?watchlist=true&days=30&page=${requestedPage}`,
       { cache: 'no-store', signal: controller.signal },
     )
       .then(async (response) => {
@@ -1296,6 +1306,7 @@ export default function SectorFlowPage() {
         if (!response.ok || payload.code !== 200 || !payload.data) {
           throw new Error(payload.msg || '30日日频资金数据加载失败')
         }
+        if (controller.signal.aborted) return
         const data = payload.data as DailyHistoryData
         setDailyPages((pages) => ({
           ...pages,
@@ -1465,221 +1476,22 @@ export default function SectorFlowPage() {
     }
   }, [chartMode, selectedStock, stockRuntimeId])
 
-  useEffect(() => {
-    let disposed = false
-    void import('echarts').then((echarts) => {
-      if (disposed || !chartContainer.current) return
-      chartRef.current = echarts.init(chartContainer.current, undefined, { renderer: 'canvas' })
-      chartRef.current.setOption(chartOptionRef.current, { notMerge: true, lazyUpdate: true })
-    })
-    const resize = () => chartRef.current?.resize()
-    window.addEventListener('resize', resize)
-    return () => {
-      disposed = true
-      window.removeEventListener('resize', resize)
-      chartRef.current?.dispose()
-      chartRef.current = null
-    }
-  }, [])
-
-  const visibleSelection = history.selection
   const visibleCodes = useMemo(
-    () => new Set(visibleSelection.map((item) => item.sector_code)),
-    [visibleSelection],
+    () => new Set(watch ? activeCodes(watch) : history.selection.map(item => item.sector_code)),
+    [watch, history.selection],
   )
+  const pendingIndustries = useMemo(() => {
+    const plotted = new Set(history.series.filter(s => s.points.length).map(s => s.sector_code))
+    const catalog = new Map(watch?.catalog.map(s => [s.code, s]))
+    return [...visibleCodes].flatMap(code => !plotted.has(code) && catalog.has(code) ? [catalog.get(code)!] : [])
+  }, [visibleCodes, history.series, watch])
+  function removeSector(code: string) {
+    if (watch) void saveWatch(setCodes(watch, activeCodes(watch).filter(c => c !== code)))
+  }
   const visibleLatest = useMemo(
     () => history.latest.filter((item) => visibleCodes.has(item.sector_code)),
     [history.latest, visibleCodes],
   )
-  const latestByCode = useMemo(
-    () => new Map(visibleLatest.map((item) => [item.sector_code, item])),
-    [visibleLatest],
-  )
-
-  const chartOption = useMemo<EChartsOption>(() => {
-    const visibleSeries = history.series.filter((item) => visibleCodes.has(item.sector_code))
-    const series: Array<LineSeriesOption | ScatterSeriesOption | EffectScatterSeriesOption> = []
-    const prepared = visibleSeries.map((item) => {
-      const values = item.points.flatMap(([timestamp, value]) => {
-        const offset = tradingTimeOffset(timestamp)
-        return offset === null ? [] : [[offset, value / 1e8, timestamp]]
-      })
-      const latest = latestByCode.get(item.sector_code)?.main_net ?? item.points.at(-1)?.[1] ?? 0
-      return { item, values, latest, endpoint: values.at(-1) }
-    })
-    const plottedAmounts = prepared.flatMap(({ values }) => (
-      values.map((value) => Number(value[1]))
-    ))
-    const dataMin = Math.min(0, ...plottedAmounts)
-    const dataMax = Math.max(0, ...plottedAmounts)
-    const dataSpan = Math.max(
-      dataMax - dataMin,
-      Math.abs(dataMax) * 0.15,
-      Math.abs(dataMin) * 0.15,
-      1,
-    )
-    const yMin = dataMin - dataSpan * 0.08
-    const yMax = dataMax + dataSpan * 0.08
-    const labelSpan = yMax - yMin
-    const orderedLabels = prepared
-      .filter((entry) => entry.endpoint)
-      .sort((a, b) => b.latest - a.latest || a.item.rank - b.item.rank)
-    const labelYByCode = new Map(orderedLabels.map((entry, index) => [
-      entry.item.sector_code,
-      orderedLabels.length <= 1
-        ? (yMin + yMax) / 2
-        : yMax - labelSpan * (0.025 + (index / (orderedLabels.length - 1)) * 0.95),
-    ]))
-
-    prepared.forEach(({ item, values, latest, endpoint }) => {
-      const color = latest > 0 ? POSITIVE : latest < 0 ? NEGATIVE : NEUTRAL
-      series.push({
-        id: item.sector_code,
-        name: displayName(item.sector_name),
-        type: 'line',
-        data: values,
-        encode: { x: 0, y: 1 },
-        showSymbol: false,
-        sampling: 'lttb',
-        animationDurationUpdate: 300,
-        lineStyle: { width: Math.abs(latest) > 1e9 ? 2 : 1.2, color, opacity: 0.82 },
-        itemStyle: { color },
-        emphasis: { focus: 'series', lineStyle: { width: 3 } },
-      })
-
-      if (!endpoint) return
-
-      const labelY = labelYByCode.get(item.sector_code) ?? Number(endpoint[1])
-      series.push({
-        id: `${item.sector_code}-label-connector`,
-        name: `${displayName(item.sector_name)} label connector`,
-        type: 'line',
-        data: [endpoint, [MAIN_LABEL_ANCHOR_SECONDS, labelY]],
-        encode: { x: 0, y: 1 },
-        showSymbol: true,
-        symbol: 'circle',
-        symbolSize: 4,
-        silent: true,
-        tooltip: { show: false },
-        animationDurationUpdate: 300,
-        z: 2,
-        lineStyle: { width: 1, color, opacity: 0.34 },
-        itemStyle: { color, opacity: 0.72 },
-        endLabel: {
-          show: true,
-          distance: 7,
-          align: 'left',
-          verticalAlign: 'middle',
-          color,
-          fontSize: 12,
-          fontWeight: 600,
-          formatter: () => `${displayName(item.sector_name)}  ${formatYi(latest)}`,
-        },
-        labelLayout: { hideOverlap: false },
-        emphasis: { disabled: true },
-      })
-
-      series.push({
-        id: `${item.sector_code}-endpoint`,
-        name: `${displayName(item.sector_name)} endpoint`,
-        type: 'scatter',
-        data: [endpoint],
-        encode: { x: 0, y: 1 },
-        symbol: 'circle',
-        symbolSize: 6,
-        silent: true,
-        tooltip: { show: false },
-        z: 4,
-        itemStyle: { color, opacity: 0.65, borderWidth: 0 },
-      })
-
-      if (flashingEndpoints.has(item.sector_code)) {
-        series.push({
-          id: `${item.sector_code}-endpoint-flash`,
-          name: `${displayName(item.sector_name)} endpoint update`,
-          type: 'effectScatter',
-          data: [endpoint],
-          encode: { x: 0, y: 1 },
-          symbol: 'circle',
-          symbolSize: 6,
-          silent: true,
-          tooltip: { show: false },
-          z: 5,
-          itemStyle: { color, opacity: 0.25 },
-          rippleEffect: { period: 1.2, scale: 1.8, brushType: 'stroke' },
-        })
-      }
-    })
-
-    return {
-      animation: true,
-      animationDuration: 0,
-      animationDurationUpdate: 300,
-      grid: { left: 60, right: 158, top: 32, bottom: 38, containLabel: true },
-      tooltip: {
-        trigger: 'axis',
-        confine: true,
-        renderMode: 'richText',
-        formatter: (params: unknown) => {
-          const items = (Array.isArray(params) ? params : [params]) as Array<{
-            seriesName?: string
-            value?: unknown
-          }>
-          const firstValue = items[0]?.value
-          const sourceTime = Array.isArray(firstValue) ? Number(firstValue[2] ?? 0) : 0
-          return [
-            sourceTime ? formatTime(sourceTime) : '--:--:--',
-            ...items.map((item) => {
-              const amount = chartAmount(item.value)
-              return `${item.seriesName ?? ''}  ${amount >= 0 ? '+' : ''}${amount.toFixed(2)}亿元`
-            }),
-          ].join('\n')
-        },
-      },
-      xAxis: {
-        type: 'value',
-        min: 0,
-        max: MAIN_LABEL_ANCHOR_SECONDS,
-        interval: 30 * 60,
-        axisLabel: {
-          color: '#94a3b8',
-          hideOverlap: true,
-          showMinLabel: true,
-          showMaxLabel: true,
-          formatter: (value: number) => (
-            value > FULL_SESSION_SECONDS ? '' : tradingAxisLabel(value)
-          ),
-        },
-        axisLine: { lineStyle: { color: '#cbd5e1' } },
-        splitLine: { show: false },
-      },
-      yAxis: {
-        type: 'value',
-        min: yMin,
-        max: yMax,
-        name: '主力净流入（亿元）',
-        nameLocation: 'middle',
-        nameRotate: 90,
-        nameGap: 48,
-        nameTextStyle: { color: '#94a3b8' },
-        axisLabel: { color: '#94a3b8', formatter: (value: number) => value.toFixed(1) },
-        splitLine: { lineStyle: { color: '#e2e8f0', opacity: 0.55 } },
-      },
-      series,
-    }
-  }, [flashingEndpoints, history.series, latestByCode, visibleCodes])
-
-  useEffect(() => {
-    chartOptionRef.current = chartOption
-    chartRef.current?.setOption(chartOption, { notMerge: true, lazyUpdate: true })
-  }, [chartOption])
-
-  useEffect(() => {
-    if (chartMode !== 'main') return
-    const frame = requestAnimationFrame(() => chartRef.current?.resize())
-    return () => cancelAnimationFrame(frame)
-  }, [chartMode])
-
   const aggregates = useMemo(() => {
     return Object.fromEntries(FLOW_METRICS.map(([key]) => [
       key,
@@ -1694,18 +1506,18 @@ export default function SectorFlowPage() {
   const detailTotalPages = Math.max(
     1,
     activeDetailPage?.total_pages
-      ?? Math.ceil((history.selection.length || 30) / DETAIL_PAGE_SIZE),
+      ?? Math.ceil((visibleCodes.size) / DETAIL_PAGE_SIZE),
   )
-  const detailTotalItems = activeDetailPage?.total_items ?? history.selection.length
+  const detailTotalItems = activeDetailPage?.total_items ?? visibleCodes.size
   const detailRangeStart = detailTotalItems ? (detailPage - 1) * DETAIL_PAGE_SIZE + 1 : 0
   const detailRangeEnd = Math.min(detailPage * DETAIL_PAGE_SIZE, detailTotalItems)
   const activeDailyPage = dailyPages[dailyPage]
   const dailyTotalPages = Math.max(
     1,
     activeDailyPage?.total_pages
-      ?? Math.ceil((history.selection.length || 30) / DETAIL_PAGE_SIZE),
+      ?? Math.ceil((visibleCodes.size) / DETAIL_PAGE_SIZE),
   )
-  const dailyTotalItems = activeDailyPage?.total_items ?? history.selection.length
+  const dailyTotalItems = activeDailyPage?.total_items ?? visibleCodes.size
   const dailyRangeStart = dailyTotalItems ? (dailyPage - 1) * DETAIL_PAGE_SIZE + 1 : 0
   const dailyRangeEnd = Math.min(dailyPage * DETAIL_PAGE_SIZE, dailyTotalItems)
   const dailyLoading = dailyLoadingPage === dailyPage
@@ -1757,7 +1569,7 @@ export default function SectorFlowPage() {
             <MetricCard
               title="净流入 / 净流出"
               value={`${inflowCount} / ${outflowCount}`}
-              detail="申万二级行业 Top 30"
+              detail={watch ? `${watch.active || '市值 Top 30'} · ${visibleCodes.size} 个板块` : '申万二级行业 Top 30'}
             />
             <MetricCard
               title="当前最强行业"
@@ -1878,24 +1690,58 @@ export default function SectorFlowPage() {
               </div>
             </div>
 
-            <div className={chartMode === 'main' ? 'relative h-[480px] min-h-[420px] w-full sm:h-[560px] lg:h-[640px]' : 'hidden'}>
-                <div ref={chartContainer} className="absolute inset-0" aria-label="行业主力资金实时曲线" />
+            {chartMode !== 'stock' && (watch ? (
+              <WatchToolbar value={watch} busy={saving} error={watchError} save={saveWatch} />
+            ) : (
+              <div className="px-4 py-2 text-xs text-slate-500">
+                {watchError || '正在加载行业目录…'}
+                {watchError && <button className="ml-2 text-sky-700" onClick={loadWatch}>重试</button>}
+              </div>
+            ))}
+            <div className={chartMode === 'main' ? 'relative' : 'hidden'}>
+                {(visibleLatest.length > 0 || loading || !watch) && <MainFlowChart
+                  key={`${history.trade_date}-${watch?.active ?? ''}`}
+                  remove={watch && !saving ? removeSector : undefined}
+                  active={chartMode === 'main'}
+                  series={history.series}
+                  codes={visibleCodes}
+                  latest={visibleLatest}
+                  flashing={flashingEndpoints}
+                />}
                 {loading && (
                   <div className="absolute inset-0 flex items-center justify-center bg-white/70 text-sm text-slate-500 backdrop-blur-sm dark:bg-slate-900/70">
                     <Radio className="mr-2 size-4 animate-pulse" />正在加载今日资金数据…
                   </div>
                 )}
-                {!loading && history.series.length === 0 && !loadError && (
-                  <div className="absolute inset-0 flex items-center justify-center text-sm text-slate-500">
-                    当前还没有今日快照，开盘后将自动开始绘制。
+                {!loading && !loadError && !visibleLatest.length && (
+                  <div className="bg-slate-50/60 px-4 py-6 text-center text-sm text-slate-500 dark:bg-slate-950/40 dark:text-slate-400">
+                    {watch && !visibleCodes.size ? '当前分组为空，请搜索添加板块。' : '当前还没有今日快照，开盘后将自动开始绘制。'}
                   </div>
+                )}
+                {!loading && !!pendingIndustries.length && (
+                  <details open={!visibleLatest.length} className="border-t border-slate-200 p-3 text-xs text-slate-600 dark:border-slate-700 dark:text-slate-300">
+                    <summary className="cursor-pointer">等待今日行情 · {pendingIndustries.length} 个板块</summary>
+                    <div className="mt-3 grid max-h-[480px] grid-cols-2 gap-2 overflow-auto sm:grid-cols-3 xl:grid-cols-5">
+                      {pendingIndustries.map(s => (
+                        <div key={s.code} className="flex min-w-0 items-center gap-1 rounded-lg border border-slate-200 py-1 pl-3 pr-1 dark:border-slate-700">
+                          <span className="truncate text-sm font-medium text-slate-800 dark:text-slate-100">{displayName(s.name)}</span>
+                          <span className="ml-auto hidden font-mono text-slate-500 sm:inline">{s.code}</span>
+                          <button disabled={saving} aria-label={`移除${displayName(s.name)}`} title="从当前分组移除"
+                            onClick={() => removeSector(s.code)}
+                            className="ml-auto cursor-pointer rounded-md p-2 text-slate-400 hover:bg-red-50 hover:text-red-700 sm:ml-0 dark:hover:bg-slate-800">
+                            <X size={14} />
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                  </details>
                 )}
             </div>
 
             {chartMode === 'detail' && (
               <div className="flex h-[480px] min-h-[420px] flex-col bg-slate-50 sm:h-[560px] lg:h-[640px] dark:bg-slate-950/40">
                 <div className="border-b border-slate-200 px-4 py-2.5 text-xs text-slate-500 dark:border-slate-800">
-                  {detailRangeStart || '--'}–{detailRangeEnd || '--'} / {detailTotalItems || 30} 行业
+                  {detailRangeStart || '--'}–{detailRangeEnd || '--'} / {detailTotalItems} 行业
                 </div>
 
                 <div className="min-h-0 flex-1 overflow-y-auto">
@@ -1961,7 +1807,7 @@ export default function SectorFlowPage() {
             {chartMode === 'daily' && (
               <div className="relative flex h-[480px] min-h-[420px] flex-col bg-slate-50 sm:h-[560px] lg:h-[640px] dark:bg-slate-950/40">
                 <div className="border-b border-slate-200 px-4 py-2.5 text-xs text-slate-500 dark:border-slate-800">
-                  {dailyRangeStart || '--'}–{dailyRangeEnd || '--'} / {dailyTotalItems || 30} 行业
+                  {dailyRangeStart || '--'}–{dailyRangeEnd || '--'} / {dailyTotalItems} 行业
                 </div>
 
                 <div className="relative min-h-0 flex-1 overflow-y-auto">

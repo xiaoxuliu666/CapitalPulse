@@ -2,7 +2,9 @@
 
 from datetime import date, datetime
 
-from fastapi import APIRouter, Query
+from fastapi import APIRouter, Query, Request
+
+from services.sector_watchlist import Watchlist
 
 from services.sector_flow_realtime import CST, sector_flow_service
 
@@ -11,6 +13,7 @@ router = APIRouter()
 
 @router.get("/sector-flow/history")
 async def get_sector_flow_history(
+    watchlist: bool = False,
     trade_date: date | None = Query(None, description="CST trade date"),
     top: int = Query(10, description="Fixed market-cap ranks to return"),
 ):
@@ -24,12 +27,13 @@ async def get_sector_flow_history(
     return {
         "code": 200,
         "msg": "success",
-        "data": sector_flow_service.history_data(target, top),
+        "data": sector_flow_service.history_data(target, None if watchlist else top),
     }
 
 
 @router.get("/sector-flow/detail-history")
 async def get_sector_flow_detail_history(
+    watchlist: bool = False,
     trade_date: date | None = Query(None, description="CST trade date"),
     page: int = Query(1, ge=1, description="Six-sector detail page"),
 ):
@@ -41,12 +45,13 @@ async def get_sector_flow_detail_history(
     return {
         "code": 200,
         "msg": "success",
-        "data": sector_flow_service.detail_history_data(target, page),
+        "data": sector_flow_service.detail_history_data(target, page, watchlist),
     }
 
 
 @router.get("/sector-flow/daily-history")
 async def get_sector_flow_daily_history(
+    watchlist: bool = False,
     trade_date: date | None = Query(None, description="CST trade date"),
     top: int = Query(30, description="Fixed market-cap ranks to return"),
     days: int = Query(30, description="Daily trading records to return"),
@@ -61,10 +66,12 @@ async def get_sector_flow_daily_history(
     target = trade_date or datetime.now(CST).date()
     data = await sector_flow_service.daily_history_data(
         target,
-        top,
+        None if watchlist else top,
         days,
         page=page,
     )
+    if not data["series"] and watchlist and sector_flow_service.watch.catalog:
+        return {"code": 200, "msg": "success", "data": data}
     if not data["series"]:
         return {"code": 503, "msg": "daily sector selection is not ready", "data": data}
     if len(data["failed_codes"]) == len(data["series"]):
@@ -82,3 +89,26 @@ async def get_sector_flow_status():
             **sector_flow_service.status_data(),
         },
     }
+
+
+@router.get("/sector-flow/watchlist")
+async def read_watchlist():
+    if not sector_flow_service.ready:
+        return {"code": 503, "msg": "板块服务尚未就绪"}
+    data = await sector_flow_service.watchlist_data()
+    if not data["catalog"]:
+        return {"code": 503, "msg": "行业目录暂不可用，请稍后重试"}
+    return {"code": 200, "data": data}
+
+
+@router.put("/sector-flow/watchlist")
+async def update_watchlist(request: Request, settings: Watchlist):
+    if request.headers.get("sec-fetch-site") not in (None, "same-origin"):
+        return {"code": 403, "msg": "请在本机看板内编辑"}
+    if not sector_flow_service.ready:
+        return {"code": 503, "msg": "板块服务尚未就绪"}
+    try:
+        data = await sector_flow_service.save_watchlist(settings)
+    except ValueError as error:
+        return {"code": 400, "msg": str(error)}
+    return {"code": 200, "data": data}

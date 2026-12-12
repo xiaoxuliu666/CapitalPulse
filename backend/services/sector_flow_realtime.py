@@ -25,6 +25,7 @@ from services.sector_flow_upstream import (
     fetch_sector_daily_data,
     fetch_sector_minute_data,
 )
+from services.sector_watchlist import WatchStore, Watchlist
 from utils.http_client import safe_fetch
 from utils.sector_selection import (
     as_float,
@@ -132,11 +133,14 @@ class SectorFlowRealtimeService:
         self._connection: sqlite3.Connection | None = None
         self._task: asyncio.Task[None] | None = None
         self._backfill_task: asyncio.Task[None] | None = None
+        self._backfilled: set[str] = set()
         self._backfill_date: date | None = None
         self._backfill_status = "idle"
         self._backfill_inserted_points = 0
         self._backfill_error: str | None = None
         self._backfill_retry_at = 0.0
+        self.watch: WatchStore
+        self._selection_lock = asyncio.Lock()
         self._daily_history_lock = asyncio.Lock()
         self._daily_refresh_date: date | None = None
         self._daily_refresh_retry_at = 0.0
@@ -199,6 +203,7 @@ class SectorFlowRealtimeService:
         self._connection = sqlite3.connect(self.db_path, check_same_thread=False)
         self.connection.execute("PRAGMA journal_mode=WAL")
         self.connection.execute("PRAGMA busy_timeout=5000")
+        self.watch = WatchStore(self.connection)
         self.connection.executescript(
             """
             CREATE TABLE IF NOT EXISTS sector_flow_selection (
@@ -343,48 +348,91 @@ class SectorFlowRealtimeService:
         self._backfill_error = None
         self._backfill_retry_at = 0.0
 
-    async def _ensure_selection(self, trade_date: date) -> bool:
-        if self._selection_date == trade_date and len(self._selection) == 30:
-            return True
-
-        self._cleanup_old_data(trade_date)
-        stored = self._load_selection(trade_date)
-        if len(stored) == 30:
-            self._selection = stored
-            self._selection_date = trade_date
-            self._reset_backfill_for_date(trade_date)
-            self._load_latest(trade_date)
-            await self.broadcast(self.snapshot_message())
-            return True
-
+    async def _refresh_catalog(self, day: date) -> None:
+        if self.watch.updated == day.isoformat():
+            return
         sectors = await fetch_all_industry_sectors()
-        if sectors is None:
-            await self._set_status("error", "无法获取行业板块列表")
-            return False
-        candidates = filter_second_level_industries([
-            {**sector, "sector_type": "industry"}
-            for sector in sectors
-        ])
-        selected = select_top_sectors(candidates, 30)
-        if len(selected) != 30:
-            await self._set_status(
-                "error",
-                f"仅获取到 {len(selected)} 个申万二级行业，无法选出 Top 30",
-            )
-            return False
+        if sectors:
+            candidates = filter_second_level_industries([
+                {**sector, "sector_type": "industry"} for sector in sectors
+            ])
+            ranked = select_top_sectors(candidates, len(candidates))
+            if len(ranked) >= 30:
+                if not self.watch.settings.revision:
+                    stored = self._load_selection(day)
+                    if len(stored) == 30:
+                        used = {s["code"] for s in stored}
+                        ranked = stored + [s for s in ranked if s["code"] not in used]
+                self.watch.refresh(ranked, day)
 
-        self._save_selection(trade_date, selected)
-        self._selection = [
-            {**sector, "rank": rank}
-            for rank, sector in enumerate(selected, start=1)
-        ]
-        self._selection_date = trade_date
-        self._reset_backfill_for_date(trade_date)
-        self._latest.clear()
-        self._last_signature = None
-        self._cleanup_old_data(trade_date)
+    async def watchlist_data(self) -> dict[str, Any]:
+        async with self._selection_lock:
+            await self._refresh_catalog(datetime.now(CST).date())
+            return self.watch.public()
+
+    async def save_watchlist(self, settings: Watchlist) -> dict[str, Any]:
+        async with self._selection_lock:
+            if not self.watch.catalog:
+                raise ValueError("行业目录尚未加载，请稍后重试")
+            self.watch.save(settings)
+            now = datetime.now(CST)
+            self._activate(now.date(), settings.selection(self.watch.catalog, collect=True))
+            self._schedule_minute_backfill(now, asyncio.get_running_loop().time())
+            result = self.watch.public()
+        await self.broadcast({"type": "watchlist", "data": result})
+        return result
+
+    def _activate(self, day: date, selected: list[dict[str, Any]]) -> None:
+        old = {s["code"] for s in self._selection}
+        new = {s["code"] for s in selected}
+        changed = self._selection_date != day or old != new
+        if self._selection_date != day:
+            self._backfilled.clear()
+        self._backfilled.intersection_update(new)
+        if day.weekday() < 5:
+            # Keep the snapshots themselves, even when a group drops a sector.
+            self.connection.execute("DELETE FROM sector_flow_selection WHERE trade_date = ?", (day.isoformat(),))
+            self._save_selection(day, selected)
+        self._selection = selected
+        self._selection_date = day
+        if changed:
+            if self._backfill_task and not self._backfill_task.done():
+                self._backfill_task.cancel()
+            self._backfill_task = None
+            self._backfill_date = None
+            self._reset_backfill_for_date(day)
+            self._daily_refresh_date = None
+            self._last_signature = None
+            self._load_latest(day)
+
+    async def _ensure_selection(self, trade_date: date) -> bool:
+        if self._selection_date == trade_date:
+            return True
+        async with self._selection_lock:
+            if self._selection_date == trade_date:
+                return True
+            self._cleanup_old_data(trade_date)
+            stored = self._load_selection(trade_date)
+            if len(stored) == 30 and not self.watch.settings.revision:
+                self._selection = stored
+                self._selection_date = trade_date
+                self._reset_backfill_for_date(trade_date)
+                self._load_latest(trade_date)
+            else:
+                await self._refresh_catalog(trade_date)
+                if not self.watch.catalog:
+                    await self._set_status("error", "无法获取完整行业板块列表")
+                    return False
+                self._activate(trade_date, self.watch.settings.selection(self.watch.catalog, collect=True))
+        if self.watch.catalog:
+            await self.broadcast({"type": "watchlist", "data": self.watch.public()})
         await self.broadcast(self.snapshot_message())
         return True
+
+    def _active_selection(self, day: date) -> list[dict[str, Any]]:
+        if self.watch.catalog:
+            return self.watch.settings.selection(self.watch.catalog)
+        return self._load_selection(day)
 
     def _cleanup_daily_cache(self) -> None:
         self.connection.execute(
@@ -404,13 +452,13 @@ class SectorFlowRealtimeService:
             )
             """
         )
+        # Newly added groups can request daily data before the next trading day.
+        keep = [s["code"] for s in self.watch.settings.selection(self.watch.catalog, collect=True)]
+        marks = ",".join("?" for _ in keep) or "''"
         self.connection.execute(
-            """
-            DELETE FROM sector_flow_daily
-            WHERE sector_code NOT IN (
-                SELECT DISTINCT sector_code FROM sector_flow_selection
-            )
-            """
+            f"""DELETE FROM sector_flow_daily
+                WHERE sector_code NOT IN (SELECT DISTINCT sector_code FROM sector_flow_selection)
+                AND sector_code NOT IN ({marks})""", keep,
         )
 
     def _cleanup_old_data(self, today: date) -> None:
@@ -449,6 +497,8 @@ class SectorFlowRealtimeService:
         ).fetchall()
         if not rows:
             self._latest.clear()
+            self._last_source_time = None
+            self._last_received_at = None
             return
         self._latest = {
             str(row[1]): {
@@ -470,7 +520,16 @@ class SectorFlowRealtimeService:
         self._last_received_at = str(latest_row[8])
 
     async def _fetch_snapshot(self) -> list[dict[str, Any]] | None:
-        secids = ",".join(f"90.{sector['code']}" for sector in self._selection)
+        codes = [s["code"] for s in self._selection]
+        batches = await asyncio.gather(*(
+            self._fetch_batch(codes[i:i + 30]) for i in range(0, len(codes), 30)
+        ))
+        if not any(batches):
+            return None
+        return [flow for batch in batches if batch for flow in batch]
+
+    async def _fetch_batch(self, codes: list[str]) -> list[dict[str, Any]] | None:
+        secids = ",".join(f"90.{code}" for code in codes)
         params = build_eastmoney_params({
             "secids": secids,
             "fields": "f12,f14,f62,f66,f72,f78,f84,f124",
@@ -503,7 +562,7 @@ class SectorFlowRealtimeService:
             now.weekday() >= 5
             or now.timetz().replace(tzinfo=None) <= MORNING_START
             or self._selection_date != now.date()
-            or len(self._selection) != 30
+            or not self._selection
             or self._backfill_status == "complete"
             or monotonic_now < self._backfill_retry_at
             or (
@@ -530,7 +589,8 @@ class SectorFlowRealtimeService:
                 return sector, data
 
         try:
-            results = await asyncio.gather(*(fetch(sector) for sector in self._selection))
+            pending = [s for s in self._selection if s["code"] not in self._backfilled]
+            results = await asyncio.gather(*(fetch(sector) for sector in pending))
             failures: list[str] = []
             candidates: list[dict[str, Any]] = []
             upper_bound = int(now.timestamp())
@@ -560,6 +620,7 @@ class SectorFlowRealtimeService:
                 received_at,
             )
             self._load_latest(now.date())
+            self._backfilled.update(s["code"] for s in pending if s["code"] not in failures)
             self._backfill_inserted_points += inserted
             if failures:
                 self._backfill_status = "error"
@@ -682,7 +743,14 @@ class SectorFlowRealtimeService:
         current = now or datetime.now(CST)
         if not await self._ensure_selection(current.date()):
             return False
+        if not self._selection:
+            self._last_source_time = None
+            await self._set_status("open", None)
+            return False
+        selection = self._selection
         flows = await self._fetch_snapshot()
+        if selection is not self._selection:
+            return False
         if not flows:
             await self._set_status("error", "板块资金快照请求失败")
             return False
@@ -763,7 +831,10 @@ class SectorFlowRealtimeService:
         ):
             return
         try:
-            result = await self.daily_history_data(now.date(), now=now)
+            if len(self._selection) > 30:
+                result = await self.daily_history_data(now.date(), top=len(self._selection), now=now)
+            else:
+                result = await self.daily_history_data(now.date(), now=now)
         except asyncio.CancelledError:
             raise
         except Exception:
@@ -851,11 +922,15 @@ class SectorFlowRealtimeService:
         ]
 
     def snapshot_message(self) -> dict[str, Any]:
-        ordered_codes = [sector["code"] for sector in self._selection]
+        active = self.watch.settings.selection(self.watch.catalog) if self.watch.catalog else self._selection
+        ordered_codes = [sector["code"] for sector in active]
         return {
             "type": "snapshot",
             "data": {
-                "selection": self.selection_data(30),
+                "selection": [
+                    {"sector_code": s["code"], "sector_name": s["name"], "rank": s["rank"],
+                     "market_cap": s["market_cap"]} for s in active
+                ],
                 "flows": [
                     self._latest[code]
                     for code in ordered_codes
@@ -865,8 +940,8 @@ class SectorFlowRealtimeService:
             },
         }
 
-    def history_data(self, trade_date: date, top: int) -> dict[str, Any]:
-        selection = self._load_selection(trade_date)[:top]
+    def history_data(self, trade_date: date, top: int | None) -> dict[str, Any]:
+        selection = self._active_selection(trade_date) if top is None else self._load_selection(trade_date)[:top]
         selection_by_code = {sector["code"]: sector for sector in selection}
         series = {
             code: {
@@ -953,8 +1028,8 @@ class SectorFlowRealtimeService:
             "status": self.status_data(),
         }
 
-    def detail_history_data(self, trade_date: date, page: int) -> dict[str, Any]:
-        selection = self._load_selection(trade_date)
+    def detail_history_data(self, trade_date: date, page: int, watchlist: bool = False) -> dict[str, Any]:
+        selection = self._active_selection(trade_date) if watchlist else self._load_selection(trade_date)
         total_items = len(selection)
         total_pages = (total_items + DETAIL_PAGE_SIZE - 1) // DETAIL_PAGE_SIZE
         start = (page - 1) * DETAIL_PAGE_SIZE
@@ -1162,7 +1237,7 @@ class SectorFlowRealtimeService:
     async def daily_history_data(
         self,
         trade_date: date,
-        top: int = 30,
+        top: int | None = 30,
         days: int = 30,
         now: datetime | None = None,
         page: int | None = None,
@@ -1173,7 +1248,7 @@ class SectorFlowRealtimeService:
     async def _daily_history_data(
         self,
         trade_date: date,
-        top: int,
+        top: int | None,
         days: int,
         now: datetime | None,
         page: int | None,
@@ -1184,7 +1259,10 @@ class SectorFlowRealtimeService:
             (trade_date.isoformat(),),
         ).fetchone()
         selection_date = date.fromisoformat(str(row[0])) if row and row[0] else None
-        full_selection = self._load_selection(selection_date)[:top] if selection_date else []
+        if top is None and self.watch.catalog:
+            full_selection = self._active_selection(trade_date)
+        else:
+            full_selection = self._load_selection(selection_date)[:top] if selection_date else []
         total_items = len(full_selection)
         total_pages = max(1, (total_items + DETAIL_PAGE_SIZE - 1) // DETAIL_PAGE_SIZE)
         selection = full_selection
