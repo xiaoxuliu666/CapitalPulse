@@ -23,7 +23,7 @@ export function sampleAt(points: Position[], x: number) {
 // under the cursor even when neither recorded sample is close to the cursor.
 export function hitLine(points: Position[], cursor: Position, radius = 8) {
   const start = Math.max(0, lowerBound(points, cursor.x - radius) - 1)
-  let closest: { distance: number; index: number; marker: Position } | undefined
+  let closest: { distance: number; index: number; segment: number; marker: Position } | undefined
   for (let i = start; i < points.length && points[i].x <= cursor.x + radius; i++) {
     const a = points[i]
     const b = points[i + 1] ?? a
@@ -37,7 +37,7 @@ export function hitLine(points: Position[], cursor: Position, radius = 8) {
     const distance = Math.hypot(cursor.x - marker.x, cursor.y - marker.y)
     if (distance <= radius && (!closest || distance < closest.distance)) {
       // Use the projection for picking only. Amounts always come from a real sample.
-      closest = { distance, index: t > 0.5 ? i + 1 : i, marker }
+      closest = { distance, segment: i, index: t > 0.5 ? i + 1 : i, marker }
     }
   }
   return closest

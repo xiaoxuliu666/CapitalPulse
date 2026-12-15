@@ -1699,7 +1699,7 @@ export default function SectorFlowPage() {
               </div>
             ))}
             <div className={chartMode === 'main' ? 'relative' : 'hidden'}>
-                {(visibleLatest.length > 0 || loading || !watch) && <MainFlowChart
+                {!loading && <MainFlowChart
                   key={`${history.trade_date}-${watch?.active ?? ''}`}
                   remove={watch && !saving ? removeSector : undefined}
                   active={chartMode === 'main'}
@@ -1709,7 +1709,7 @@ export default function SectorFlowPage() {
                   flashing={flashingEndpoints}
                 />}
                 {loading && (
-                  <div className="absolute inset-0 flex items-center justify-center bg-white/70 text-sm text-slate-500 backdrop-blur-sm dark:bg-slate-900/70">
+                  <div className="flex h-48 items-center justify-center bg-white/70 text-sm text-slate-500 backdrop-blur-sm dark:bg-slate-900/70">
                     <Radio className="mr-2 size-4 animate-pulse" />正在加载今日资金数据…
                   </div>
                 )}

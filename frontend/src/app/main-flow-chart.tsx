@@ -8,6 +8,8 @@ import {
   FULL_SESSION_SECONDS, NEGATIVE, NEUTRAL, POSITIVE,
 } from './flow-format'
 import { hitLine, sampleAt, type Position } from './flow-hit'
+import { AnomalyControls, useAnomalySettings } from './anomaly-controls'
+import { detectAnomalies, matchesDirection, type Anomaly, type Direction, type PlotSample, type Settings } from './flow-anomaly'
 
 type Props = {
   remove?: (code: string) => void
@@ -23,19 +25,35 @@ type Sector = {
   name: string
   latest: number
   color: string
-  data: [number, number, number][]
+  data: PlotSample[]
+  anomalies: Anomaly[]
 }
 type Line = Sector & { points: Position[]; labelY: number }
-type Reading = { code: string; index: number; marker: Position }
+type Reading = { code: string; index: number; marker: Position; event?: Anomaly }
 
 const dashes = ['', '10 4', '2 4', '10 4 2 4', '16 4 5 4']
 const maxPins = dashes.length
 const action = 'shrink-0 cursor-pointer rounded-md px-2 py-1.5 hover:bg-slate-200 focus-visible:outline-sky-500 dark:hover:bg-slate-700'
 
+function readHit(line: Line, cursor: Position) {
+  const hit = hitLine(line.points, cursor)
+  if (!hit) return
+  // A reversal shares a sample with the previous event. Use the segment under
+  // the pointer before falling back to its nearest sample or a small arrow.
+  const event = line.anomalies.find(a => hit.segment >= a.start && hit.segment < a.end)
+    ?? line.anomalies.find(a => hit.index === a.end || hit.index === a.start)
+  if (event) return { ...hit, event }
+  const arrow = line.anomalies.find(a => {
+    const end = line.points[a.end]
+    return Math.hypot(cursor.x - end.x, cursor.y - end.y) <= 5
+  })
+  return arrow ? { ...hit, index: arrow.end, marker: line.points[arrow.end], event: arrow } : { ...hit, event }
+}
+
 function nearby(lines: Line[], cursor: Position) {
-  return lines.flatMap(({ code, points }) => {
-    const hit = hitLine(points, cursor)
-    return hit ? [{ code, ...hit }] : []
+  return lines.flatMap(line => {
+    const hit = readHit(line, cursor)
+    return hit ? [{ code: line.code, ...hit }] : []
   }).sort((a, b) => a.distance - b.distance)
 }
 
@@ -102,6 +120,48 @@ const Highlight = memo(function Highlight({ line, dash }: { line: Line; dash: st
     fill="none" stroke={line.color} strokeWidth="3.5" strokeLinejoin="round" strokeDasharray={dash} />
 })
 
+const AnomalyMarks = memo(function AnomalyMarks({ line, settings }: { line: Line; settings: Settings }) {
+  return line.anomalies.map(event => {
+    const { x, y } = line.points[event.end]
+    const sign = event.change > 0 ? 1 : -1
+    const color = sign > 0 ? settings.inflow : settings.outflow
+    const path = line.points.slice(event.start, event.end + 1).map(p => `${p.x},${p.y}`).join(' ')
+    return (
+      <g key={event.from} data-interval={event.from} data-sector={line.code}>
+        <polyline points={path} fill="none" stroke={color} strokeWidth={4.5} strokeLinecap="round" strokeLinejoin="round" />
+        <polygon points={`${x},${y - 6 * sign} ${x - 5},${y + 4 * sign} ${x + 5},${y + 4 * sign}`}
+          fill={color} strokeWidth={1} className="stroke-white dark:stroke-slate-900" />
+      </g>
+    )
+  })
+})
+
+function intervalAmount(amount: number) {
+  if (Math.abs(amount) >= 0.01) return formatYi(amount * 1e8, 3)
+  return `${amount >= 0 ? '+' : ''}${(amount * 1e4).toFixed(2)}万`
+}
+
+function IntervalInfo({ line, event, settings, detailed }: {
+  line: Line; event: Anomaly; settings: Settings; detailed: boolean
+}) {
+  const up = event.change > 0
+  return (
+    <span className="mt-1 block border-t border-slate-200 pt-1 tabular-nums dark:border-slate-700">
+      <span className="flex flex-wrap items-center justify-between gap-1 font-medium">
+        <span><span style={{ color: up ? settings.inflow : settings.outflow }}>{up ? '▲' : '▼'}</span>
+          {up ? ' 快速流入' : ' 快速流出'} · {intervalAmount(event.change)}</span>
+        <span>{formatTime(event.from).slice(0, 5)}–{formatTime(event.to).slice(0, 5)}</span>
+      </span>
+      {detailed && <>
+        <span className="mt-1 block">区间累计值 {intervalAmount(line.data[event.start][1])} → {intervalAmount(line.data[event.end][1])}</span>
+        <span className="block text-slate-500 dark:text-slate-400">
+          持续 {(event.to - event.from) / 60} 分钟 · 峰值 {event.peak.toFixed(1)} 倍
+        </span>
+      </>}
+    </span>
+  )
+}
+
 export function MainFlowChart({ active, series, latest, codes, flashing, remove }: Props) {
   const container = useRef<HTMLDivElement>(null)
   const [chart, setChart] = useState<ECharts>()
@@ -109,8 +169,22 @@ export function MainFlowChart({ active, series, latest, codes, flashing, remove 
   const [pins, setPins] = useState<string[]>([])
   const [onlyPins, setOnlyPins] = useState(false)
   const [cursor, setCursor] = useState<Position | null>(null)
-  const [menu, setMenu] = useState<{ anchor: Position; hits: { code: string; time: number; marker: Position }[] } | null>(null)
+  const [menu, setMenu] = useState<{ anchor: Position; hits: { code: string; time: number; marker: Position; from?: number }[] } | null>(null)
   const [preview, setPreview] = useState<string | null>(null)
+
+  const { settings, save, temporary } = useAnomalySettings()
+  const [direction, setDirection] = useState<Direction>('all')
+  const [onlyEvents, setOnlyEvents] = useState(false)
+  const [minute, setMinute] = useState(() => Math.floor(Date.now() / 60000))
+
+  // Close the previous bucket even when the last quote precedes the minute boundary.
+  useEffect(() => {
+    if (!active || !settings.enabled) return
+    const tick = () => setMinute(Math.floor(Date.now() / 60000))
+    const timer = window.setInterval(tick, 1000)
+    tick()
+    return () => window.clearInterval(timer)
+  }, [active, settings.enabled])
 
   const sectors = useMemo(() => {
     const amounts = new Map(latest.map(item => [item.sector_code, item.main_net]))
@@ -125,18 +199,33 @@ export function MainFlowChart({ active, series, latest, codes, flashing, remove 
       if (!data.length) return []
       const amount = amounts.get(code) ?? data.at(-1)![1] * 1e8
       const color = amount > 0 ? POSITIVE : amount < 0 ? NEGATIVE : NEUTRAL
-      return [{ code, name: displayName(item.sector_name), latest: amount, color, data }]
+      return [{ code, name: displayName(item.sector_name), latest: amount, color, data, anomalies: detectAnomalies(data, settings, minute * 60) }]
     }).sort((a, b) => b.latest - a.latest)
-  }, [series, codes, latest])
+  }, [series, codes, latest, settings, minute])
+
+  const counts = useMemo(() => {
+    const all = sectors.flatMap(s => s.anomalies)
+    const incoming = all.filter(a => a.change > 0).length
+    return { incoming, outgoing: all.length - incoming }
+  }, [sectors])
 
   const selected = useMemo(() => pins.flatMap(code => sectors.find(s => s.code === code) ?? []), [pins, sectors])
   const filtered = onlyPins && selected.length > 0
-  const visible = useMemo(() => filtered ? sectors.filter(s => pins.includes(s.code)) : sectors, [filtered, sectors, pins])
+  const visible = useMemo(() => {
+    const scope = filtered ? sectors.filter(s => pins.includes(s.code)) : sectors
+    if (!settings.enabled) return scope
+    const marked = direction === 'all' ? scope : scope.map(s => ({
+      ...s, anomalies: s.anomalies.filter(a => matchesDirection(a, direction)),
+    }))
+    return onlyEvents ? marked.filter(s => s.anomalies.length) : marked
+  }, [filtered, sectors, pins, settings.enabled, direction, onlyEvents])
+  const hasLines = visible.length > 0
   const { lines, grid, right, bottom, compact, option } = useMemo(
     () => makePlot(visible, width, height), [visible, width, height],
   )
 
   useEffect(() => {
+    if (!hasLines || !active) return
     const element = container.current!
     let instance: ECharts | undefined
     let disposed = false
@@ -155,10 +244,10 @@ export function MainFlowChart({ active, series, latest, codes, flashing, remove 
       observer.disconnect()
       instance?.dispose()
     }
-  }, [])
+  }, [active, hasLines])
 
   useLayoutEffect(() => {
-    if (!active || !chart || !width) return
+    if (!active || !chart || chart.isDisposed() || !width) return
     if (chart.getWidth() !== width || chart.getHeight() !== height) chart.resize({ width, height })
     chart.setOption(option, { notMerge: true })
   }, [active, chart, width, height, option])
@@ -215,39 +304,57 @@ export function MainFlowChart({ active, series, latest, codes, flashing, remove 
     // Keep the candidate order and timestamps stable even if a backfill inserts points.
     setMenu({
       anchor,
-      hits: hits.map(({ code, index, marker }) => ({
-        code, marker, time: lines.find(line => line.code === code)!.data[index][2],
+      hits: hits.map(({ code, index, marker, event }) => ({
+        code, marker, from: event?.from, time: lines.find(line => line.code === code)!.data[index][2],
       })),
     })
   }
 
+  const pinnedVisible = selected.some(s => lines.some(l => l.code === s.code))
   const readings: Reading[] = []
   if (menu) {
     for (const hit of menu.hits) {
       const line = lines.find(l => l.code === hit.code)
       if (!line) continue
       const index = line.data.findIndex(sample => sample[2] === hit.time)
-      if (index >= 0) readings.push({ code: line.code, index, marker: hit.marker })
+      if (index >= 0) readings.push({
+        code: line.code, index, marker: hit.marker,
+        event: line.anomalies.find(a => a.from === hit.from),
+      })
     }
-  } else if (cursor && selected.length) {
+  } else if (cursor && pinnedVisible) {
     for (const sector of selected) {
-      const line = lines.find(l => l.code === sector.code)!
+      const line = lines.find(l => l.code === sector.code)
+      if (!line) continue
       if (cursor.x < line.points[0].x - 8 || cursor.x > line.points.at(-1)!.x + 8) continue
-      const index = sampleAt(line.points, cursor.x)
-      readings.push({ code: line.code, index, marker: line.points[index] })
+      const hit = readHit(line, cursor)
+      if (hit?.event) readings.push({ code: line.code, ...hit })
+      else {
+        const index = sampleAt(line.points, cursor.x)
+        const event = line.anomalies.find(a => index >= a.start && index <= a.end)
+        readings.push({ code: line.code, index, event, marker: line.points[index] })
+      }
     }
   } else if (cursor) readings.push(...nearby(lines, cursor))
 
   const focus = preview ?? readings[0]?.code
   const primary = readings.find(r => r.code === focus) ?? readings[0]
   const anchor = menu?.anchor ?? cursor
-  const comparing = selected.length > 0 && !menu
+  const comparing = pinnedVisible && !menu
   const dense = !!menu || (!comparing && readings.length > 1)
-  const panelWidth = Math.min(276, width - 16)
+  const panelWidth = Math.min(304, width - 16)
   const atLimit = selected.length >= maxPins
 
   return (
     <>
+      <AnomalyControls settings={settings} {...counts} direction={direction} only={onlyEvents}
+        save={next => {
+          dismiss()
+          if (!next.enabled) { setDirection('all'); setOnlyEvents(false) }
+          save(next)
+        }}
+        filter={(dir, only) => { dismiss(); setDirection(dir); setOnlyEvents(only) }} />
+      {temporary && <p className="px-3 text-xs text-amber-700">浏览器存储不可用，异动设置仅本次生效。</p>}
       {!!sectors.length && (
         <div className="flex flex-wrap items-center gap-2 border-b border-slate-100 bg-slate-50/70 px-3 py-2 text-xs text-slate-600 dark:border-slate-800 dark:bg-slate-950/40 dark:text-slate-300">
           {!selected.length ? (
@@ -276,7 +383,15 @@ export function MainFlowChart({ active, series, latest, codes, flashing, remove 
           )}
         </div>
       )}
-      <div className="relative h-[480px] w-full sm:h-[620px] lg:h-[660px]"
+      {!!sectors.length && !hasLines && (
+        <div className="py-14 text-center text-sm text-slate-500">
+          当前范围内暂无匹配的异动
+          <button className={action + ' text-sky-700 dark:text-sky-300'} onClick={() => {
+            setDirection('all'); setOnlyEvents(false); setOnlyPins(false)
+          }}>查看全部板块</button>
+        </div>
+      )}
+      <div hidden={!hasLines} className="relative h-[480px] w-full sm:h-[620px] lg:h-[660px]"
         style={width >= 650 ? { minHeight: visible.length * 21 + 66 } : undefined}>
         <div ref={container} className="absolute inset-0" aria-label="行业主力资金实时曲线" />
         <div className="absolute inset-0" onClick={clickPlot}
@@ -287,7 +402,7 @@ export function MainFlowChart({ active, series, latest, codes, flashing, remove 
         />
         {width > 0 && (
           <svg className="pointer-events-none absolute inset-0 size-full" aria-hidden="true">
-            {(focus || selected.length > 0) && (
+            {(focus || pinnedVisible) && (
               <rect x={grid.left} y={grid.top} width={right - grid.left} height={bottom - grid.top}
                 className="fill-white dark:fill-slate-900" opacity={0.82} />
             )}
@@ -296,7 +411,7 @@ export function MainFlowChart({ active, series, latest, codes, flashing, remove 
               const bright = line.code === focus || pin >= 0
               const end = line.points.at(-1)!
               return (
-                <g key={line.code} opacity={bright || (!focus && !selected.length) ? 1 : 0.15}>
+                <g key={line.code} opacity={bright || (!focus && !pinnedVisible) ? 1 : 0.15}>
                   {bright && <Highlight line={line} dash={dashes[pin] ?? ''} />}
                   {!compact && <line x1={end.x} y1={end.y} x2={right} y2={line.labelY}
                     stroke={line.color} opacity={bright ? 0.85 : 0.34} strokeWidth={bright ? 1.6 : 1} />}
@@ -306,6 +421,11 @@ export function MainFlowChart({ active, series, latest, codes, flashing, remove 
                 </g>
               )
             })}
+            {lines.map(line => line.anomalies.length > 0 && (
+              <g key={line.code} opacity={(!focus && !pinnedVisible) || line.code === focus || pins.includes(line.code) ? 1 : 0.12}>
+                <AnomalyMarks line={line} settings={settings} />
+              </g>
+            ))}
             {primary && (
               <g stroke="#64748b" strokeDasharray="4 4" opacity="0.75">
                 <line x1={primary.marker.x} x2={primary.marker.x} y1={grid.top} y2={bottom} />
@@ -314,7 +434,7 @@ export function MainFlowChart({ active, series, latest, codes, flashing, remove 
             )}
             {readings.filter(r => comparing || r === primary).map(r => (
               <circle key={r.code} cx={r.marker.x} cy={r.marker.y} r="5" stroke="white" strokeWidth="2"
-                fill={lines.find(l => l.code === r.code)?.color} />
+                fill={r.event ? (r.event.change > 0 ? settings.inflow : settings.outflow) : lines.find(l => l.code === r.code)?.color} />
             ))}
           </svg>
         )}
@@ -324,7 +444,7 @@ export function MainFlowChart({ active, series, latest, codes, flashing, remove 
             style={{
               width: panelWidth,
               left: anchor.x + panelWidth + 16 < width ? anchor.x + 12 : Math.max(8, anchor.x - panelWidth - 12),
-              top: Math.max(8, Math.min(anchor.y + 12, height - Math.min(readings.length, 6) * 44 - 106)),
+              top: Math.max(8, Math.min(anchor.y + 12, height - Math.min(6, readings.length + 2) * 56 - 100)),
             }}>
             {dense && (
               <div className="flex min-h-7 items-center justify-between px-2 font-medium">
@@ -332,7 +452,7 @@ export function MainFlowChart({ active, series, latest, codes, flashing, remove 
                 {menu && <button type="button" className={action} aria-label="关闭候选列表" onClick={dismiss}><X size={14} /></button>}
               </div>
             )}
-            <div className="max-h-66 overflow-y-auto overscroll-contain">
+            <div className="max-h-80 overflow-y-auto overscroll-contain">
               {(menu ? readings : readings.slice(0, 6)).map(r => {
                 const line = lines.find(l => l.code === r.code)
                 const sample = line?.data[r.index]
@@ -340,6 +460,7 @@ export function MainFlowChart({ active, series, latest, codes, flashing, remove 
                 const [, value, time] = sample
                 const prev = line.data[r.index - 1]
                 const pinned = pins.includes(line.code)
+                const event = r.event
                 const row = (
                   <>
                     <span className="flex items-center gap-1.5">
@@ -355,6 +476,8 @@ export function MainFlowChart({ active, series, latest, codes, flashing, remove 
                         较上次 {prev ? formatYi((value - prev[1]) * 1e8, 3) : '—'}
                       </span>
                     </span>
+                    {event && <IntervalInfo line={line} event={event} settings={settings}
+                      detailed={r === primary || readings.length === 1} />}
                   </>
                 )
                 const style = 'block w-full rounded-md px-2 py-1.5 text-left ' + (r.code === focus ? 'bg-sky-50 dark:bg-sky-950' : '')
@@ -390,7 +513,7 @@ export function MainFlowChart({ active, series, latest, codes, flashing, remove 
   function label(line: Line) {
     const pinned = pins.includes(line.code)
     const bright = pinned || focus === line.code
-    const dimmed = !bright && (focus || selected.length)
+    const dimmed = !bright && (focus || pinnedVisible)
     return (
       <div key={line.code} className={`group flex min-w-0 w-full items-center ${compact ? 'min-h-11' : 'h-full max-h-8'}`}>
       <button type="button" aria-pressed={pinned}
