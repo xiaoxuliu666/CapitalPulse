@@ -23,12 +23,11 @@ async def get_sector_flow_history(
         return {"code": 503, "msg": "sector-flow collector is disabled", "data": None}
     if not sector_flow_service.ready:
         return {"code": 503, "msg": "sector-flow collector is not ready", "data": None}
-    target = trade_date or datetime.now(CST).date()
-    return {
-        "code": 200,
-        "msg": "success",
-        "data": sector_flow_service.history_data(target, None if watchlist else top),
-    }
+    today = datetime.now(CST).date()
+    data = sector_flow_service.history_data(trade_date or today, None if watchlist else top)
+    if watchlist and trade_date is None:
+        data["archive_dates"] = sector_flow_service.snapshot_dates_before(today)
+    return {"code": 200, "msg": "success", "data": data}
 
 
 @router.get("/sector-flow/detail-history")

@@ -81,7 +81,7 @@ function GroupPicker({ value, change, busy }: { value: Watchlist; change: (w: Wa
   </select>
 }
 
-export function WatchToolbar(props: Props) {
+export function WatchToolbar(props: Props & { children?: React.ReactNode }) {
   const { value, busy, save, error } = props
   const [query, setQuery] = useState('')
   const [open, setOpen] = useState(false)
@@ -126,8 +126,11 @@ export function WatchToolbar(props: Props) {
         )}
       </div>
       <span className="text-xs text-slate-500 dark:text-slate-400">{busy ? '保存中…' : `已选 ${codes.length} 个`}</span>
-      <button type="button" className={button + ' ml-auto'} disabled={busy}
-        onClick={() => { setEditing(true); setOpen(false) }}><Settings2 size={15} />板块管理</button>
+      <div className="ml-auto flex flex-wrap items-center gap-2">
+        {props.children}
+        <button type="button" className={button} disabled={busy}
+          onClick={() => { setEditing(true); setOpen(false) }}><Settings2 size={15} />板块管理</button>
+      </div>
     </div>
     {error && !editing && <p role="alert" className="mt-1 text-xs text-amber-700 dark:text-amber-300">{error}</p>}
     {editing && <Manager {...props} close={() => setEditing(false)} />}

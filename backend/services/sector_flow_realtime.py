@@ -128,7 +128,7 @@ class SectorFlowRealtimeService:
     def __init__(self) -> None:
         self.enabled = _env_bool("SECTOR_FLOW_ENABLED", True)
         self.poll_seconds = max(1.0, float(os.getenv("SECTOR_FLOW_POLL_SECONDS", "3")))
-        self.retention_days = max(1, int(os.getenv("SECTOR_FLOW_RETENTION_DAYS", "30")))
+        self.retention_days = max(0, int(os.getenv("SECTOR_FLOW_RETENTION_DAYS", "0")))
         self.db_path = env_path("SECTOR_FLOW_DB_PATH", DEFAULT_DB_PATH)
         self._connection: sqlite3.Connection | None = None
         self._task: asyncio.Task[None] | None = None
@@ -462,15 +462,14 @@ class SectorFlowRealtimeService:
         )
 
     def _cleanup_old_data(self, today: date) -> None:
-        cutoff = (today - timedelta(days=self.retention_days)).isoformat()
-        self.connection.execute(
-            "DELETE FROM sector_flow_snapshot WHERE trade_date < ?",
-            (cutoff,),
-        )
-        self.connection.execute(
-            "DELETE FROM sector_flow_selection WHERE trade_date < ?",
-            (cutoff,),
-        )
+        if self.retention_days:
+            cutoff = (today - timedelta(days=self.retention_days)).isoformat()
+            self.connection.execute(
+                "DELETE FROM sector_flow_snapshot WHERE trade_date < ?", (cutoff,)
+            )
+            self.connection.execute(
+                "DELETE FROM sector_flow_selection WHERE trade_date < ?", (cutoff,)
+            )
         self._cleanup_daily_cache()
         self.connection.commit()
 
@@ -939,6 +938,23 @@ class SectorFlowRealtimeService:
                 "status": self.status_data(),
             },
         }
+
+    def snapshot_dates_before(self, day: date) -> list[str]:
+        # Seek directly to the last record of each day via the date index.
+        # A DISTINCT scan would visit every intraday quote in the archive.
+        rows = self.connection.execute(
+            """
+            WITH RECURSIVE days(day) AS (
+                SELECT MAX(trade_date) FROM sector_flow_snapshot WHERE trade_date < ?
+                UNION ALL
+                SELECT (SELECT MAX(trade_date) FROM sector_flow_snapshot WHERE trade_date < days.day)
+                FROM days WHERE day IS NOT NULL
+            )
+            SELECT day FROM days WHERE day IS NOT NULL ORDER BY day DESC
+            """,
+            (day.isoformat(),),
+        )
+        return [row[0] for row in rows]
 
     def history_data(self, trade_date: date, top: int | None) -> dict[str, Any]:
         selection = self._active_selection(trade_date) if top is None else self._load_selection(trade_date)[:top]

@@ -448,6 +448,28 @@ class SectorFlowDatabaseTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(refresh.await_count, 2)
         self.assertIsNone(self.service._daily_refresh_date)
 
+    def test_archive_survives_restart_and_lists_only_recorded_past_days(self):
+        self.service.retention_days = 0
+        today = date(2026, 7, 27)
+        old = date(2026, 4, 1)
+        self.service._save_selection(date(2026, 4, 2), make_sectors())
+        for day in (today, old, date(2026, 7, 24)):
+            self.service._save_selection(day, make_sectors())
+            ts = int(datetime(day.year, day.month, day.day, 10, tzinfo=CST).timestamp())
+            self.service._persist_snapshot(day, [
+                make_flow("BK0001", ts, day.day),
+                make_flow("BK0001", ts + 3, day.day + 1),
+            ], day.isoformat())
+        self.service._cleanup_old_data(today)
+        self.service.connection.close()
+        self.service._open_database()
+        self.assertEqual(self.service.snapshot_dates_before(today), ["2026-07-24", "2026-04-01"])
+        self.assertEqual(self.service.history_data(old, None)["latest"][0]["main_net"], 2)
+        self.assertEqual(self.service.detail_history_data(old, 1, True)["series"][0]["points"][-1][1], 2)
+        self.service.retention_days = 30
+        self.service._cleanup_old_data(today)
+        self.assertEqual(self.service.snapshot_dates_before(today), ["2026-07-24"])
+
     def test_retention_cleanup_removes_only_expired_dates(self):
         self.service.retention_days = 30
         old_date = date(2026, 6, 26)

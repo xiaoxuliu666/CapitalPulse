@@ -121,8 +121,12 @@ SECTOR_FLOW_ENABLED=true
 SECTOR_FLOW_POLL_SECONDS=3
 STOCK_FLOW_POLL_SECONDS=3
 SECTOR_FLOW_DB_PATH=data/sector_flow_realtime.sqlite3
-SECTOR_FLOW_RETENTION_DAYS=30
+SECTOR_FLOW_RETENTION_DAYS=0
 ```
+
+后端运行时会按北京时间将采集到的板块分时快照写入本地 SQLite。主力资金累计和行业细分流向可按日期查看当前分组的历史数据，未采集到的时段或板块不会用今日数据填充。查看历史时后台继续采集，点击「今天」回到实时页面。
+
+`SECTOR_FLOW_RETENTION_DAYS=0` 表示长期保留分时快照和每日板块记录，数据库会随采集量增长。旧版用户如需长期保留，请将本地 `backend/.env` 中的原值 30 改为 0 并重启后端。设置正整数会在切换交易日时删除早于指定自然天数的记录。30 日主力流向的日频缓存独立管理。
 
 #### 前端：`frontend/.env.local`
 
