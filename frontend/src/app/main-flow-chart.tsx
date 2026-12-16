@@ -8,13 +8,16 @@ import {
   FULL_SESSION_SECONDS, NEGATIVE, NEUTRAL, POSITIVE,
 } from './flow-format'
 import { hitLine, sampleAt, type Position } from './flow-hit'
+import type { DetailPoint } from './flow-replay'
 import { AnomalyControls, useAnomalySettings } from './anomaly-controls'
 import { detectAnomalies, matchesDirection, type Anomaly, type Direction, type PlotSample, type Settings } from './flow-anomaly'
 
 type Props = {
   remove?: (code: string) => void
   active: boolean
-  series: { sector_code: string; sector_name: string; points: [number, number][] }[]
+  series: { sector_code: string; sector_name: string; points: [number, number][] | DetailPoint[] }[]
+  playbackTime?: number
+  playbackEnded?: boolean
   latest: { sector_code: string; main_net: number }[]
   codes: Set<string>
   flashing: Set<string>
@@ -111,7 +114,7 @@ function makePlot(sectors: Sector[], width: number, height: number) {
       lineStyle: { width: Math.abs(latest) > 1e9 ? 2 : 1.2, color, opacity: 0.82 },
     })),
   }
-  return { lines, grid, right, bottom, compact, option }
+  return { lines, grid, right, bottom, compact, duration, option }
 }
 
 // Moving along a locked curve should not rebuild the entire path on every frame.
@@ -162,7 +165,7 @@ function IntervalInfo({ line, event, settings, detailed }: {
   )
 }
 
-export function MainFlowChart({ active, series, latest, codes, flashing, remove }: Props) {
+export function MainFlowChart({ active, series, latest, codes, flashing, remove, playbackTime, playbackEnded }: Props) {
   const container = useRef<HTMLDivElement>(null)
   const [chart, setChart] = useState<ECharts>()
   const [{ width, height }, setSize] = useState({ width: 0, height: 0 })
@@ -186,7 +189,11 @@ export function MainFlowChart({ active, series, latest, codes, flashing, remove 
     return () => window.clearInterval(timer)
   }, [active, settings.enabled])
 
+  const playhead = playbackTime === undefined ? null : tradingTimeOffset(playbackTime)
+  const asOf = playbackTime === undefined ? minute * 60
+    : playbackEnded ? Math.min(Math.ceil(playbackTime / 60), minute) * 60 : playbackTime
   const sectors = useMemo(() => {
+    if (!active && playbackTime !== undefined) return []
     const amounts = new Map(latest.map(item => [item.sector_code, item.main_net]))
     return series.flatMap(item => {
       const code = item.sector_code
@@ -199,9 +206,9 @@ export function MainFlowChart({ active, series, latest, codes, flashing, remove 
       if (!data.length) return []
       const amount = amounts.get(code) ?? data.at(-1)![1] * 1e8
       const color = amount > 0 ? POSITIVE : amount < 0 ? NEGATIVE : NEUTRAL
-      return [{ code, name: displayName(item.sector_name), latest: amount, color, data, anomalies: detectAnomalies(data, settings, minute * 60) }]
+      return [{ code, name: displayName(item.sector_name), latest: amount, color, data, anomalies: detectAnomalies(data, settings, asOf) }]
     }).sort((a, b) => b.latest - a.latest)
-  }, [series, codes, latest, settings, minute])
+  }, [active, playbackTime, series, codes, latest, settings, asOf])
 
   const counts = useMemo(() => {
     const all = sectors.flatMap(s => s.anomalies)
@@ -220,7 +227,7 @@ export function MainFlowChart({ active, series, latest, codes, flashing, remove 
     return onlyEvents ? marked.filter(s => s.anomalies.length) : marked
   }, [filtered, sectors, pins, settings.enabled, direction, onlyEvents])
   const hasLines = visible.length > 0
-  const { lines, grid, right, bottom, compact, option } = useMemo(
+  const { lines, grid, right, bottom, compact, duration, option } = useMemo(
     () => makePlot(visible, width, height), [visible, width, height],
   )
 
@@ -393,7 +400,7 @@ export function MainFlowChart({ active, series, latest, codes, flashing, remove 
       )}
       <div hidden={!hasLines} className="relative h-[480px] w-full sm:h-[620px] lg:h-[660px]"
         style={width >= 650 ? { minHeight: visible.length * 21 + 66 } : undefined}>
-        <div ref={container} className="absolute inset-0" aria-label="行业主力资金实时曲线" />
+        <div ref={container} className="absolute inset-0" aria-label={playhead === null ? '行业主力资金实时曲线' : '行业主力资金回放曲线'} />
         <div className="absolute inset-0" onClick={clickPlot}
           onPointerMove={event => {
             if (!menu && event.pointerType !== 'touch') setCursor(position(event))
@@ -402,6 +409,10 @@ export function MainFlowChart({ active, series, latest, codes, flashing, remove 
         />
         {width > 0 && (
           <svg className="pointer-events-none absolute inset-0 size-full" aria-hidden="true">
+            {playhead !== null && (
+              <path d={`M${grid.left + (right - grid.left) * playhead / duration} ${grid.top}V${bottom}`}
+                stroke="#0284c7" strokeDasharray="4 4" opacity={0.65} />
+            )}
             {(focus || pinnedVisible) && (
               <rect x={grid.left} y={grid.top} width={right - grid.left} height={bottom - grid.top}
                 className="fill-white dark:fill-slate-900" opacity={0.82} />

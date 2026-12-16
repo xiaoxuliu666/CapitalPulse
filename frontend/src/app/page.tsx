@@ -6,6 +6,8 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { activeCodes, setCodes, WatchToolbar, type Watchlist } from './sector-watchlist'
 import { MainFlowChart } from './main-flow-chart'
 import { TradeDatePicker } from './trade-date-picker'
+import { ReplayButton, ReplayControls, useFlowReplay } from './replay-controls'
+import type { DetailHistoryPage, DetailPoint, DetailSectorSeries } from './flow-replay'
 import {
   displayName, formatTime, formatYi, tradingAxisLabel, tradingTimeOffset,
   FULL_SESSION_SECONDS, NEGATIVE, NEUTRAL, POSITIVE,
@@ -58,24 +60,7 @@ type SectorSeries = {
   points: [number, number][]
 }
 
-type DetailPoint = [number, number, number, number, number, number]
-
-type DetailSectorSeries = {
-  rank: number
-  sector_code: string
-  sector_name: string
-  points: DetailPoint[]
-}
-
-type DetailHistoryPage = {
-  trade_date: string
-  page: number
-  page_size: number
-  total_items: number
-  total_pages: number
-  series: DetailSectorSeries[]
-}
-
+const NO_FLASH = new Set<string>()
 type DailyPoint = [string, number, number, number, number, number]
 
 type DailySectorSeries = {
@@ -957,6 +942,8 @@ function emptyHistory(day = ''): HistoryData {
 }
 
 export default function SectorFlowPage() {
+  const replay = useFlowReplay()
+  const { frame, exit: exitReplay } = replay
   const socketRef = useRef<WebSocket | null>(null)
   const stockSocketRef = useRef<WebSocket | null>(null)
   const reconnectTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
@@ -1148,6 +1135,7 @@ export default function SectorFlowPage() {
 
   function changeDate(day: string) {
     if (day === archiveRef.current) return
+    exitReplay()
     archiveRef.current = day
     setArchiveDate(day)
     setLoading(true)
@@ -1165,6 +1153,7 @@ export default function SectorFlowPage() {
     if (next.revision < watchVersion.current) return
     setWatch(next)
     if (next.revision === watchVersion.current && next.updated === watchDate.current) return
+    exitReplay()
     watchDate.current = next.updated
     watchVersion.current = next.revision
     if (archiveRef.current) {
@@ -1176,7 +1165,7 @@ export default function SectorFlowPage() {
     setDetailPages({})
     setDailyPages({})
     void fetchHistory()
-  }, [fetchHistory])
+  }, [fetchHistory, exitReplay])
 
   const loadWatch = useCallback(async () => {
     try {
@@ -1291,6 +1280,7 @@ export default function SectorFlowPage() {
     const rollover = setInterval(() => {
       if (shanghaiDay() !== liveDay) {
         if (!archiveRef.current) {
+          exitReplay()
           setHistory(emptyHistory())
           setLoading(true)
           void fetchHistory()
@@ -1315,14 +1305,14 @@ export default function SectorFlowPage() {
         socket.close()
       }
     }
-  }, [connectSocket, fetchHistory, loadWatch])
+  }, [connectSocket, fetchHistory, loadWatch, exitReplay])
 
   useEffect(() => {
     latestFlowsRef.current = history.latest
   }, [history.latest])
 
   useEffect(() => {
-    if (chartMode !== 'detail' || loading || detailPages[detailPage]) return
+    if (chartMode !== 'detail' || replay.track || loading || detailPages[detailPage]) return
     const controller = new AbortController()
     const requestedPage = detailPage
     setDetailLoadingPage(requestedPage)
@@ -1356,7 +1346,7 @@ export default function SectorFlowPage() {
       })
 
     return () => controller.abort()
-  }, [chartMode, detailPage, detailPages, archiveDate, loading])
+  }, [chartMode, detailPage, detailPages, archiveDate, loading, replay.track])
 
   useEffect(() => {
     if (chartMode !== 'daily' || dailyPages[dailyPage]) return
@@ -1557,8 +1547,8 @@ export default function SectorFlowPage() {
     if (watch) void saveWatch(setCodes(watch, activeCodes(watch).filter(c => c !== code)))
   }
   const visibleLatest = useMemo(
-    () => history.latest.filter((item) => visibleCodes.has(item.sector_code)),
-    [history.latest, visibleCodes],
+    () => frame?.latest ?? history.latest.filter((item) => visibleCodes.has(item.sector_code)),
+    [frame, history.latest, visibleCodes],
   )
   const aggregates = useMemo(() => {
     return Object.fromEntries(FLOW_METRICS.map(([key]) => [
@@ -1570,7 +1560,11 @@ export default function SectorFlowPage() {
   const inflowCount = visibleLatest.filter((flow) => flow.main_net > 0).length
   const outflowCount = visibleLatest.filter((flow) => flow.main_net < 0).length
   const leader = [...visibleLatest].sort((a, b) => b.main_net - a.main_net)[0]
-  const activeDetailPage = detailPages[detailPage]
+  const activeDetailPage = frame ? {
+    total_items: frame.series.length,
+    total_pages: Math.ceil(frame.series.length / DETAIL_PAGE_SIZE),
+    series: frame.series.slice((detailPage - 1) * DETAIL_PAGE_SIZE, detailPage * DETAIL_PAGE_SIZE),
+  } : detailPages[detailPage]
   const detailTotalPages = Math.max(
     1,
     activeDetailPage?.total_pages
@@ -1603,7 +1597,7 @@ export default function SectorFlowPage() {
     })
   }
   const activeViewError = chartMode === 'detail'
-    ? detailError
+    ? (frame ? null : detailError)
     : chartMode === 'daily'
       ? dailyError
       : chartMode === 'stock'
@@ -1614,7 +1608,11 @@ export default function SectorFlowPage() {
       && !!history.status.last_source_time
       && Date.now() / 1000 - history.status.last_source_time > 10)
   const datePicker = (chartMode === 'main' || chartMode === 'detail') && today && (
-    <TradeDatePicker today={today} dates={archiveDates} value={archiveDate} change={changeDate} />
+    <>
+      <ReplayButton player={replay} disabled={loading || saving || !!loadError || !visibleLatest.length}
+        start={() => void replay.start(history.trade_date, visibleCodes)} />
+      <TradeDatePicker today={today} dates={archiveDates} value={archiveDate} change={changeDate} />
+    </>
   )
 
   return (
@@ -1641,19 +1639,19 @@ export default function SectorFlowPage() {
             <MetricCard
               title="净流入 / 净流出"
               value={`${inflowCount} / ${outflowCount}`}
-              detail={archiveDate ? `已记录 ${visibleLatest.length} / ${visibleCodes.size} 个板块`
+              detail={archiveDate || frame ? `已记录 ${visibleLatest.length} / ${visibleCodes.size} 个板块`
                 : watch ? `${watch.active || '市值 Top 30'} · ${visibleCodes.size} 个板块` : '申万二级行业 Top 30'}
             />
             <MetricCard
-              title={archiveDate ? '当日最强行业' : '当前最强行业'}
+              title={frame ? '此时最强行业' : archiveDate ? '当日最强行业' : '当前最强行业'}
               value={leader ? displayName(leader.sector_name) : '--'}
               detail={leader ? formatYi(leader.main_net) : archiveDate ? '暂无记录' : '等待交易数据'}
               positive={leader ? leader.main_net >= 0 : undefined}
             />
             <MetricCard
-              title={archiveDate ? '历史回看' : '市场状态'}
-              value={archiveDate || statusLabel(history.status.market_status)}
-              detail={`${archiveDate ? '最后记录' : '源时间'} ${formatTime(history.status.last_source_time)}`}
+              title={frame ? (replay.playing ? '回放中' : replay.finished ? '回放结束' : '回放已暂停') : archiveDate ? '历史回看' : '市场状态'}
+              value={frame ? formatTime(frame.time) : archiveDate || statusLabel(history.status.market_status)}
+              detail={frame ? history.trade_date : `${archiveDate ? '最后记录' : '源时间'} ${formatTime(history.status.last_source_time)}`}
             />
             {FLOW_METRICS.map(([key, label]) => {
               const value = aggregates[key] || 0
@@ -1702,7 +1700,7 @@ export default function SectorFlowPage() {
                 </button>
                 <button
                   type="button"
-                  onClick={() => { changeDate(''); setChartMode('daily') }}
+                  onClick={() => { exitReplay(); changeDate(''); setChartMode('daily') }}
                   aria-pressed={chartMode === 'daily'}
                   className={`rounded-md px-3 py-1.5 text-xs font-medium transition-colors ${
                     chartMode === 'daily'
@@ -1714,7 +1712,7 @@ export default function SectorFlowPage() {
                 </button>
                 <button
                   type="button"
-                  onClick={() => { changeDate(''); setChartMode('stock') }}
+                  onClick={() => { exitReplay(); changeDate(''); setChartMode('stock') }}
                   aria-pressed={chartMode === 'stock'}
                   className={`rounded-md px-3 py-1.5 text-xs font-medium transition-colors ${
                     chartMode === 'stock'
@@ -1727,7 +1725,7 @@ export default function SectorFlowPage() {
               </div>
               <div className="min-w-0 text-right">
                 <h2 className="font-medium">
-                  {archiveDate && <span className="mr-2 text-xs text-sky-700 dark:text-sky-300">历史回看 · {archiveDate}</span>}
+                  {(archiveDate || frame) && <span className="mr-2 text-xs text-sky-700 dark:text-sky-300">{frame ? '回放' : '历史回看'} · {history.trade_date}</span>}
                   {chartMode === 'main'
                     ? '主力资金累计曲线'
                     : chartMode === 'detail'
@@ -1743,7 +1741,7 @@ export default function SectorFlowPage() {
                     <span className="flex items-center gap-1">
                       <Clock3 className="size-3" />
                       {chartMode === 'main'
-                        ? formatTime(history.status.last_source_time)
+                        ? formatTime(frame?.time ?? history.status.last_source_time)
                         : `日频 · 截至 ${dailyLastDate ?? '--'}`}
                     </span>
                   </div>
@@ -1758,7 +1756,7 @@ export default function SectorFlowPage() {
                     <span className="flex items-center gap-1">
                       <Clock3 className="size-3" />
                       {chartMode === 'detail'
-                        ? formatTime(history.status.last_source_time)
+                        ? formatTime(frame?.time ?? history.status.last_source_time)
                         : `${formatTime(stockLastTime)} · ${statusLabel(stockMarketStatus)}`}
                     </span>
                   </div>
@@ -1777,15 +1775,18 @@ export default function SectorFlowPage() {
                 {datePicker}
               </div>
             ))}
+            <ReplayControls player={replay} />
             <div className={chartMode === 'main' ? 'relative' : 'hidden'}>
                 {!loading && <MainFlowChart
                   key={`${history.trade_date}-${watch?.active ?? ''}`}
-                  remove={watch && !saving && !archiveDate ? removeSector : undefined}
+                  remove={watch && !saving && !archiveDate && !frame ? removeSector : undefined}
                   active={chartMode === 'main'}
-                  series={history.series}
+                  series={frame?.series ?? history.series}
+                  playbackTime={frame?.time}
+                  playbackEnded={replay.finished}
                   codes={visibleCodes}
                   latest={visibleLatest}
-                  flashing={flashingEndpoints}
+                  flashing={frame ? NO_FLASH : flashingEndpoints}
                 />}
                 {loading && (
                   <div className="flex h-48 items-center justify-center bg-white/70 text-sm text-slate-500 backdrop-blur-sm dark:bg-slate-900/70">
@@ -1798,7 +1799,7 @@ export default function SectorFlowPage() {
                       : archiveDate ? '当前分组在这一天没有记录，请切换日期或分组。' : '当前还没有今日快照，开盘后将自动开始绘制。'}
                   </div>
                 )}
-                {!loading && !loadError && !!pendingIndustries.length && (
+                {!frame && !loading && !loadError && !!pendingIndustries.length && (
                   <details open={!visibleLatest.length} className="border-t border-slate-200 p-3 text-xs text-slate-600 dark:border-slate-700 dark:text-slate-300">
                     <summary className="cursor-pointer">{archiveDate ? '当日无记录' : '等待今日行情'} · {pendingIndustries.length} 个板块</summary>
                     <div className="mt-3 grid max-h-[480px] grid-cols-2 gap-2 overflow-auto sm:grid-cols-3 xl:grid-cols-5">
@@ -1847,15 +1848,15 @@ export default function SectorFlowPage() {
                   )}
                   {activeDetailPage && activeDetailPage.series.length > 0 && (
                     <div className="grid grid-cols-1 gap-3 p-3 xl:h-full xl:grid-cols-3 xl:grid-rows-2">
-                      {activeDetailPage.series.map((sector) => archiveDate && !sector.points.length ? (
+                      {activeDetailPage.series.map((sector) => (archiveDate || frame) && !sector.points.length ? (
                         <div key={sector.sector_code} className="grid min-h-32 place-items-center text-sm text-slate-500">
-                          {displayName(sector.sector_name)} · 当日无记录
+                          {displayName(sector.sector_name)} · {frame ? '此时暂无记录' : '当日无记录'}
                         </div>
                       ) : (
                         <DetailSectorChart
                           key={sector.sector_code}
                           sector={sector}
-                          flashing={flashingEndpoints.has(sector.sector_code)}
+                          flashing={!frame && flashingEndpoints.has(sector.sector_code)}
                         />
                       ))}
                     </div>
