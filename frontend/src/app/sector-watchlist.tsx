@@ -49,7 +49,7 @@ function exclude(w: Watchlist, code: string) {
 const collator = new Intl.Collator('zh-CN-u-co-pinyin')
 const initials = 'abcdefghjklmnopqrstwxyz'
 const boundaries = [...'阿八嚓搭蛾发噶哈击喀垃妈拿哦趴七然撒他挖西压匝']
-function matches(s: Industry, text: string) {
+export function matchesIndustry(s: Industry, text: string) {
   const q = text.trim().toLowerCase()
   if (!q || s.name.toLowerCase().includes(q) || s.code.toLowerCase().includes(q)) return true
   return [...displayName(s.name).replaceAll('银行', 'yh').replaceAll('行业', 'hy').replaceAll('乘用', 'cy')]
@@ -81,17 +81,20 @@ function GroupPicker({ value, change, busy }: { value: Watchlist; change: (w: Wa
   </select>
 }
 
-export function WatchToolbar(props: Props & { children?: React.ReactNode }) {
-  const { value, busy, save, error } = props
-  const [query, setQuery] = useState('')
+export function WatchToolbar(props: Props & {
+  query: string
+  setQuery: (query: string) => void
+  matchedCount: number
+  children?: React.ReactNode
+}) {
+  const { value, busy, save, error, query, setQuery, matchedCount } = props
   const [open, setOpen] = useState(false)
   const [editing, setEditing] = useState(false)
   const codes = activeCodes(value)
-  const results = value.catalog.filter(s => matches(s, query))
+  const results = query.trim() ? value.catalog.filter(s => matchesIndustry(s, query)) : []
 
   function add(s: Industry) {
     if (busy || codes.includes(s.code) || value.excluded.includes(s.code)) return
-    setQuery('')
     setOpen(false)
     void save(setCodes(value, [...codes, s.code]))
   }
@@ -102,30 +105,37 @@ export function WatchToolbar(props: Props & { children?: React.ReactNode }) {
       <div className="relative order-last w-full sm:order-none sm:w-auto sm:min-w-44 sm:max-w-sm sm:flex-1"
         onBlur={event => { if (!event.currentTarget.contains(event.relatedTarget)) setOpen(false) }}>
         <Search size={15} className="absolute left-3 top-2.5 text-slate-400" />
-        <input className={input + ' w-full pl-9'} aria-label="搜索添加板块" placeholder="搜索添加板块 · 名称 / 拼音首字母 / 代码"
+        <input className={input + ' w-full pl-9 pr-9'} aria-label="搜索板块" placeholder="搜索板块 · 名称 / 拼音首字母 / 代码"
           value={query} disabled={busy} onFocus={() => setOpen(true)}
           onChange={event => { setQuery(event.target.value); setOpen(true) }}
           onKeyDown={event => {
             if (event.nativeEvent.isComposing) return
-            if (event.key === 'Escape') { event.stopPropagation(); setOpen(false) }
-            if (event.key === 'Enter' && open && results.length) add(results[0])
+            if (event.key === 'Escape' && open) { event.stopPropagation(); setOpen(false) }
+            if (event.key === 'Enter') setOpen(false)
           }} />
+        {query && <button type="button" aria-label="清空板块搜索"
+          className={icon + ' absolute right-1 top-1'}
+          onClick={() => { setQuery(''); setOpen(false) }}><X size={15} /></button>}
         {open && query.trim() && (
           <div className="absolute inset-x-0 top-10 max-h-64 overflow-auto rounded-xl border border-slate-200 bg-white p-1 text-sm shadow-lg dark:border-slate-700 dark:bg-slate-900">
             {!results.length && <p className="p-3 text-xs">未找到匹配的申万二级行业</p>}
             {results.map(s => {
               const blocked = value.excluded.includes(s.code)
               const included = codes.includes(s.code)
-              return <button type="button" key={s.code} onClick={() => add(s)} disabled={included || blocked}
-                className="flex w-full cursor-pointer items-center gap-2 rounded-lg p-2 hover:bg-sky-50 disabled:cursor-default disabled:text-slate-500 dark:hover:bg-slate-800">
+              return <div key={s.code} className="flex items-center gap-2 rounded-lg p-2">
                 {displayName(s.name)} <span className="font-mono text-xs text-slate-500">{s.code}</span>
-                <span className="ml-auto text-xs">{blocked ? '已排除，请先恢复' : included ? '已添加' : '＋ 添加'}</span>
-              </button>
+                {included || blocked
+                  ? <span className="ml-auto text-xs text-slate-500">{blocked ? '已排除，请先恢复' : '已添加'}</span>
+                  : <button type="button" className={button + ' ml-auto'} disabled={busy}
+                    aria-label={`添加${displayName(s.name)}`} onClick={() => add(s)}>＋ 添加</button>}
+              </div>
             })}
           </div>
         )}
       </div>
-      <span className="text-xs text-slate-500 dark:text-slate-400">{busy ? '保存中…' : `已选 ${codes.length} 个`}</span>
+      <span className="text-xs text-slate-500 dark:text-slate-400">
+        {busy ? '保存中…' : query.trim() ? `匹配 ${matchedCount} / ${codes.length} 个` : `已选 ${codes.length} 个`}
+      </span>
       <div className="ml-auto flex flex-wrap items-center gap-2">
         {props.children}
         <button type="button" className={button} disabled={busy}
@@ -148,7 +158,7 @@ function Manager({ value, busy, save, error, close }: Props & { close: () => voi
   const invalid = draft.groups.some(g => !g.name.trim() || g.name.trim() === automatic
     || draft.groups.some(other => other !== g && g.name.trim() === other.name.trim()))
   const options = draft.catalog.filter(s => {
-    if (!matches(s, query)) return false
+    if (!matchesIndustry(s, query)) return false
     if (filter === '已排除') return draft.excluded.includes(s.code)
     if (draft.excluded.includes(s.code)) return false
     return filter === '全部' || codes.includes(s.code) === (filter === '已添加')

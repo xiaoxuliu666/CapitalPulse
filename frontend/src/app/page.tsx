@@ -3,7 +3,7 @@
 // Single-page real-time sector capital-flow dashboard.
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { activeCodes, setCodes, WatchToolbar, type Watchlist } from './sector-watchlist'
+import { activeCodes, matchesIndustry, setCodes, WatchToolbar, type Watchlist } from './sector-watchlist'
 import { MainFlowChart } from './main-flow-chart'
 import { TradeDatePicker } from './trade-date-picker'
 import { ReplayButton, ReplayControls, useFlowReplay } from './replay-controls'
@@ -962,6 +962,8 @@ export default function SectorFlowPage() {
   const [loadError, setLoadError] = useState<string | null>(null)
   const [flashingEndpoints, setFlashingEndpoints] = useState<Set<string>>(() => new Set())
   const [chartMode, setChartMode] = useState<ChartMode>('main')
+  const [sectorQuery, setSectorQuery] = useState('')
+  const sectorQueryVersion = useRef(0)
   const [detailPage, setDetailPage] = useState(1)
   const [detailPages, setDetailPages] = useState<Record<number, DetailHistoryPage>>({})
   const [detailLoadingPage, setDetailLoadingPage] = useState<number | null>(null)
@@ -971,6 +973,7 @@ export default function SectorFlowPage() {
   const [dailyLoadingPage, setDailyLoadingPage] = useState<number | null>(null)
   const [dailyError, setDailyError] = useState<string | null>(null)
   const [stockQuery, setStockQuery] = useState('')
+  const [stockSearchOpen, setStockSearchOpen] = useState(false)
   const [stockSearchResults, setStockSearchResults] = useState<StockSearchResult[]>([])
   const [stockSearching, setStockSearching] = useState(false)
   const [stockSearchError, setStockSearchError] = useState<string | null>(null)
@@ -1058,16 +1061,28 @@ export default function SectorFlowPage() {
   }, [stockWatchlist])
 
   const selectedStockIsSaved = stockWatchlist?.some((stock) => stock.quote_id === selectedStock?.quote_id)
+  const stockKeyword = stockQuery.trim().toLowerCase()
+  const matchedStocks = stockWatchlist?.filter(stock =>
+    stock.name.toLowerCase().includes(stockKeyword) || stock.code.toLowerCase().includes(stockKeyword),
+  )
 
   function selectStock(stock: StockSearchResult) {
-    setStockQuery('')
-    setStockSearchResults([])
+    setStockSearchOpen(false)
     if (selectedStock?.quote_id === stock.quote_id) return
 
     setSelectedStock(stock)
     setStockHistory(null)
     setStockError(null)
     setStockMarketStatus(history.status.market_status)
+  }
+
+  function changeStockQuery(query: string) {
+    setStockQuery(query)
+    setStockSearchOpen(!!query.trim())
+    if (query.trim() === stockQuery.trim()) return
+    setStockSearchResults([])
+    setStockSearchError(null)
+    setStockSearching(!!query.trim())
   }
 
   function addStockToWatchlist(stock: StockSearchResult) {
@@ -1084,10 +1099,37 @@ export default function SectorFlowPage() {
   const [watch, setWatch] = useState<Watchlist | null>(null)
   const [watchError, setWatchError] = useState<string | null>(null)
   const [saving, setSaving] = useState(false)
+  const visibleCodes = useMemo(
+    () => new Set(watch ? activeCodes(watch) : history.selection.map(item => item.sector_code)),
+    [watch, history.selection],
+  )
+  const filterActive = !!sectorQuery.trim()
+  const matchedCodes = useMemo(() => {
+    if (!filterActive || !watch) return visibleCodes
+    return new Set(watch.catalog
+      .filter(sector => visibleCodes.has(sector.code) && matchesIndustry(sector, sectorQuery))
+      .map(sector => sector.code))
+  }, [filterActive, sectorQuery, visibleCodes, watch])
+  const sectorFilter = filterActive ? [...matchedCodes].join(',') : null
+  const noSectorMatches = filterActive && !matchedCodes.size
   const watchVersion = useRef(-1)
   const watchDate = useRef('')
   const historyRequest = useRef(0)
   const historyController = useRef<AbortController | null>(null)
+
+  function changeSectorQuery(query: string) {
+    setSectorQuery(query)
+    if (query.trim().toLowerCase() === sectorQuery.trim().toLowerCase()) return
+    sectorQueryVersion.current++
+    setDetailPage(1)
+    setDailyPage(1)
+    setDetailPages({})
+    setDailyPages({})
+    setDetailLoadingPage(null)
+    setDailyLoadingPage(null)
+    setDetailError(null)
+    setDailyError(null)
+  }
 
   const fetchHistory = useCallback(async () => {
     const request = ++historyRequest.current
@@ -1312,15 +1354,17 @@ export default function SectorFlowPage() {
   }, [history.latest])
 
   useEffect(() => {
-    if (chartMode !== 'detail' || replay.track || loading || detailPages[detailPage]) return
+    if (chartMode !== 'detail' || replay.track || loading || noSectorMatches || detailPages[detailPage]) return
     const controller = new AbortController()
     const requestedPage = detailPage
+    const queryVersion = sectorQueryVersion.current
     setDetailLoadingPage(requestedPage)
     setDetailError(null)
 
     const query = new URLSearchParams({ watchlist: 'true', page: String(requestedPage) })
     if (archiveDate) query.set('trade_date', archiveDate)
-    void fetch(`/api/finance/sector-flow/detail-history?${query}`, {
+    if (sectorFilter) query.set('sector_codes', sectorFilter)
+    const timer = setTimeout(() => void fetch(`/api/finance/sector-flow/detail-history?${query}`, {
       cache: 'no-store',
       signal: controller.signal,
     })
@@ -1329,34 +1373,41 @@ export default function SectorFlowPage() {
         if (!response.ok || payload.code !== 200 || !payload.data) {
           throw new Error(payload.msg || '行业细分历史加载失败')
         }
-        if (controller.signal.aborted) return
+        if (controller.signal.aborted || sectorQueryVersion.current !== queryVersion) return
         if (archiveRef.current !== archiveDate) return
         if (archiveDate && payload.data.trade_date !== archiveDate) throw new Error('返回日期不匹配')
+        if (sectorFilter && (payload.data.total_items > matchedCodes.size
+          || payload.data.series.some((sector: DetailSectorSeries) => !matchedCodes.has(sector.sector_code)))) {
+          throw new Error('后端返回了筛选范围外的板块，请刷新后重试')
+        }
         const data = archiveDate ? payload.data : mergeDetailHistoryPage(payload.data, latestFlowsRef.current)
         setDetailPages((pages) => ({ ...pages, [requestedPage]: data }))
       })
       .catch((error: unknown) => {
-        if (controller.signal.aborted) return
+        if (controller.signal.aborted || sectorQueryVersion.current !== queryVersion) return
         setDetailError(error instanceof Error ? error.message : '行业细分历史加载失败')
       })
       .finally(() => {
-        if (!controller.signal.aborted) {
+        if (!controller.signal.aborted && sectorQueryVersion.current === queryVersion) {
           setDetailLoadingPage((page) => page === requestedPage ? null : page)
         }
-      })
+      }), sectorFilter ? 220 : 0)
 
-    return () => controller.abort()
-  }, [chartMode, detailPage, detailPages, archiveDate, loading, replay.track])
+    return () => { clearTimeout(timer); controller.abort() }
+  }, [chartMode, detailPage, detailPages, archiveDate, loading, replay.track, sectorFilter, noSectorMatches])
 
   useEffect(() => {
-    if (chartMode !== 'daily' || dailyPages[dailyPage]) return
+    if (chartMode !== 'daily' || noSectorMatches || dailyPages[dailyPage]) return
     const controller = new AbortController()
     const requestedPage = dailyPage
+    const queryVersion = sectorQueryVersion.current
     setDailyLoadingPage(requestedPage)
     setDailyError(null)
 
-    void fetch(
-      `/api/finance/sector-flow/daily-history?watchlist=true&days=30&page=${requestedPage}`,
+    const query = new URLSearchParams({ watchlist: 'true', days: '30', page: String(requestedPage) })
+    if (sectorFilter) query.set('sector_codes', sectorFilter)
+    const timer = setTimeout(() => void fetch(
+      `/api/finance/sector-flow/daily-history?${query}`,
       { cache: 'no-store', signal: controller.signal },
     )
       .then(async (response) => {
@@ -1364,25 +1415,29 @@ export default function SectorFlowPage() {
         if (!response.ok || payload.code !== 200 || !payload.data) {
           throw new Error(payload.msg || '30日日频资金数据加载失败')
         }
-        if (controller.signal.aborted) return
+        if (controller.signal.aborted || sectorQueryVersion.current !== queryVersion) return
         const data = payload.data as DailyHistoryData
+        if (sectorFilter && (data.total_items > matchedCodes.size
+          || data.series.some(sector => !matchedCodes.has(sector.sector_code)))) {
+          throw new Error('后端返回了筛选范围外的板块，请刷新后重试')
+        }
         setDailyPages((pages) => ({
           ...pages,
           [requestedPage]: mergeDailyHistory(pages[requestedPage] ?? null, data),
         }))
       })
       .catch((error: unknown) => {
-        if (controller.signal.aborted) return
+        if (controller.signal.aborted || sectorQueryVersion.current !== queryVersion) return
         setDailyError(error instanceof Error ? error.message : '30日日频资金数据加载失败')
       })
       .finally(() => {
-        if (!controller.signal.aborted) {
+        if (!controller.signal.aborted && sectorQueryVersion.current === queryVersion) {
           setDailyLoadingPage((page) => page === requestedPage ? null : page)
         }
-      })
+      }), sectorFilter ? 220 : 0)
 
-    return () => controller.abort()
-  }, [chartMode, dailyPage, dailyPages])
+    return () => { clearTimeout(timer); controller.abort() }
+  }, [chartMode, dailyPage, dailyPages, sectorFilter, noSectorMatches])
 
   useEffect(() => {
     if (chartMode !== 'stock') return
@@ -1406,7 +1461,7 @@ export default function SectorFlowPage() {
           if (!response.ok || payload.code !== 200 || !Array.isArray(payload.data)) {
             throw new Error(payload.msg || '股票搜索失败')
           }
-          setStockSearchResults(payload.data as StockSearchResult[])
+          if (!controller.signal.aborted) setStockSearchResults(payload.data as StockSearchResult[])
         })
         .catch((error: unknown) => {
           if (controller.signal.aborted) return
@@ -1534,15 +1589,11 @@ export default function SectorFlowPage() {
     }
   }, [chartMode, selectedStock, stockRuntimeId])
 
-  const visibleCodes = useMemo(
-    () => new Set(watch ? activeCodes(watch) : history.selection.map(item => item.sector_code)),
-    [watch, history.selection],
-  )
   const pendingIndustries = useMemo(() => {
     const plotted = new Set(history.series.filter(s => s.points.length).map(s => s.sector_code))
     const catalog = new Map(watch?.catalog.map(s => [s.code, s]))
-    return [...visibleCodes].flatMap(code => !plotted.has(code) && catalog.has(code) ? [catalog.get(code)!] : [])
-  }, [visibleCodes, history.series, watch])
+    return [...matchedCodes].flatMap(code => !plotted.has(code) && catalog.has(code) ? [catalog.get(code)!] : [])
+  }, [matchedCodes, history.series, watch])
   function removeSector(code: string) {
     if (watch) void saveWatch(setCodes(watch, activeCodes(watch).filter(c => c !== code)))
   }
@@ -1560,26 +1611,28 @@ export default function SectorFlowPage() {
   const inflowCount = visibleLatest.filter((flow) => flow.main_net > 0).length
   const outflowCount = visibleLatest.filter((flow) => flow.main_net < 0).length
   const leader = [...visibleLatest].sort((a, b) => b.main_net - a.main_net)[0]
-  const activeDetailPage = frame ? {
-    total_items: frame.series.length,
-    total_pages: Math.ceil(frame.series.length / DETAIL_PAGE_SIZE),
-    series: frame.series.slice((detailPage - 1) * DETAIL_PAGE_SIZE, detailPage * DETAIL_PAGE_SIZE),
+  const plottedLatest = visibleLatest.some(flow => matchedCodes.has(flow.sector_code))
+  const replayMatches = frame?.series.filter(sector => matchedCodes.has(sector.sector_code))
+  const activeDetailPage = replayMatches ? {
+    total_items: replayMatches.length,
+    total_pages: Math.ceil(replayMatches.length / DETAIL_PAGE_SIZE),
+    series: replayMatches.slice((detailPage - 1) * DETAIL_PAGE_SIZE, detailPage * DETAIL_PAGE_SIZE),
   } : detailPages[detailPage]
   const detailTotalPages = Math.max(
     1,
     activeDetailPage?.total_pages
-      ?? Math.ceil((visibleCodes.size) / DETAIL_PAGE_SIZE),
+      ?? Math.ceil(matchedCodes.size / DETAIL_PAGE_SIZE),
   )
-  const detailTotalItems = activeDetailPage?.total_items ?? visibleCodes.size
+  const detailTotalItems = activeDetailPage?.total_items ?? matchedCodes.size
   const detailRangeStart = detailTotalItems ? (detailPage - 1) * DETAIL_PAGE_SIZE + 1 : 0
   const detailRangeEnd = Math.min(detailPage * DETAIL_PAGE_SIZE, detailTotalItems)
   const activeDailyPage = dailyPages[dailyPage]
   const dailyTotalPages = Math.max(
     1,
     activeDailyPage?.total_pages
-      ?? Math.ceil((visibleCodes.size) / DETAIL_PAGE_SIZE),
+      ?? Math.ceil(matchedCodes.size / DETAIL_PAGE_SIZE),
   )
-  const dailyTotalItems = activeDailyPage?.total_items ?? visibleCodes.size
+  const dailyTotalItems = activeDailyPage?.total_items ?? matchedCodes.size
   const dailyRangeStart = dailyTotalItems ? (dailyPage - 1) * DETAIL_PAGE_SIZE + 1 : 0
   const dailyRangeEnd = Math.min(dailyPage * DETAIL_PAGE_SIZE, dailyTotalItems)
   const dailyLoading = dailyLoadingPage === dailyPage
@@ -1639,8 +1692,8 @@ export default function SectorFlowPage() {
             <MetricCard
               title="净流入 / 净流出"
               value={`${inflowCount} / ${outflowCount}`}
-              detail={archiveDate || frame ? `已记录 ${visibleLatest.length} / ${visibleCodes.size} 个板块`
-                : watch ? `${watch.active || '市值 Top 30'} · ${visibleCodes.size} 个板块` : '申万二级行业 Top 30'}
+              detail={archiveDate || frame ? `分组统计 · 已记录 ${visibleLatest.length} / ${visibleCodes.size} 个`
+                : watch ? `分组统计 · ${watch.active || '市值 Top 30'} · ${visibleCodes.size} 个` : '申万二级行业 Top 30'}
             />
             <MetricCard
               title={frame ? '此时最强行业' : archiveDate ? '当日最强行业' : '当前最强行业'}
@@ -1765,7 +1818,8 @@ export default function SectorFlowPage() {
             </div>
 
             {chartMode !== 'stock' && (watch ? (
-              <WatchToolbar value={watch} busy={saving} error={watchError} save={saveWatch}>
+              <WatchToolbar value={watch} busy={saving} error={watchError} save={saveWatch}
+                query={sectorQuery} setQuery={changeSectorQuery} matchedCount={matchedCodes.size}>
                 {datePicker}
               </WatchToolbar>
             ) : (
@@ -1776,6 +1830,13 @@ export default function SectorFlowPage() {
               </div>
             ))}
             <ReplayControls player={replay} />
+            {chartMode !== 'stock' && noSectorMatches && (
+              <div className="border-b border-slate-100 px-4 py-5 text-center text-sm text-slate-500 dark:border-slate-800">
+                当前分组没有匹配板块。
+                <button type="button" className="ml-2 cursor-pointer text-sky-700 underline dark:text-sky-300"
+                  onClick={() => changeSectorQuery('')}>清空搜索</button>
+              </div>
+            )}
             <div className={chartMode === 'main' ? 'relative' : 'hidden'}>
                 {!loading && <MainFlowChart
                   key={`${history.trade_date}-${watch?.active ?? ''}`}
@@ -1785,6 +1846,7 @@ export default function SectorFlowPage() {
                   playbackTime={frame?.time}
                   playbackEnded={replay.finished}
                   codes={visibleCodes}
+                  matchedCodes={matchedCodes}
                   latest={visibleLatest}
                   flashing={frame ? NO_FLASH : flashingEndpoints}
                 />}
@@ -1793,14 +1855,16 @@ export default function SectorFlowPage() {
                     <Radio className="mr-2 size-4 animate-pulse" />正在加载{archiveDate || '今日'}资金数据…
                   </div>
                 )}
-                {!loading && !loadError && !visibleLatest.length && (
+                {!loading && !loadError && !noSectorMatches && !plottedLatest && (
                   <div className="bg-slate-50/60 px-4 py-6 text-center text-sm text-slate-500 dark:bg-slate-950/40 dark:text-slate-400">
                     {watch && !visibleCodes.size ? '当前分组为空，请搜索添加板块。'
-                      : archiveDate ? '当前分组在这一天没有记录，请切换日期或分组。' : '当前还没有今日快照，开盘后将自动开始绘制。'}
+                      : frame ? '当前回放时刻尚无匹配板块记录。'
+                        : filterActive ? '匹配的板块在所选日期暂无记录。'
+                          : archiveDate ? '当前分组在这一天没有记录，请切换日期或分组。' : '当前还没有今日快照，开盘后将自动开始绘制。'}
                   </div>
                 )}
                 {!frame && !loading && !loadError && !!pendingIndustries.length && (
-                  <details open={!visibleLatest.length} className="border-t border-slate-200 p-3 text-xs text-slate-600 dark:border-slate-700 dark:text-slate-300">
+                  <details open={!plottedLatest} className="border-t border-slate-200 p-3 text-xs text-slate-600 dark:border-slate-700 dark:text-slate-300">
                     <summary className="cursor-pointer">{archiveDate ? '当日无记录' : '等待今日行情'} · {pendingIndustries.length} 个板块</summary>
                     <div className="mt-3 grid max-h-[480px] grid-cols-2 gap-2 overflow-auto sm:grid-cols-3 xl:grid-cols-5">
                       {pendingIndustries.map(s => (
@@ -1819,7 +1883,7 @@ export default function SectorFlowPage() {
                 )}
             </div>
 
-            {chartMode === 'detail' && (
+            {chartMode === 'detail' && !noSectorMatches && (
               <div className="flex h-[480px] min-h-[420px] flex-col bg-slate-50 sm:h-[560px] lg:h-[640px] dark:bg-slate-950/40">
                 <div className="border-b border-slate-200 px-4 py-2.5 text-xs text-slate-500 dark:border-slate-800">
                   {detailRangeStart || '--'}–{detailRangeEnd || '--'} / {detailTotalItems} 行业
@@ -1889,7 +1953,7 @@ export default function SectorFlowPage() {
               </div>
             )}
 
-            {chartMode === 'daily' && (
+            {chartMode === 'daily' && !noSectorMatches && (
               <div className="relative flex h-[480px] min-h-[420px] flex-col bg-slate-50 sm:h-[560px] lg:h-[640px] dark:bg-slate-950/40">
                 <div className="border-b border-slate-200 px-4 py-2.5 text-xs text-slate-500 dark:border-slate-800">
                   {dailyRangeStart || '--'}–{dailyRangeEnd || '--'} / {dailyTotalItems} 行业
@@ -1971,16 +2035,26 @@ export default function SectorFlowPage() {
             {chartMode === 'stock' && (
               <div className="flex h-[480px] min-h-[420px] flex-col bg-slate-50 sm:h-[560px] lg:h-[640px] dark:bg-slate-950/40">
                 <div className="flex flex-col gap-3 border-b border-slate-200 px-4 py-3 lg:flex-row lg:items-start dark:border-slate-800">
-                  <div className="relative min-w-0 lg:w-[30%] lg:max-w-md lg:shrink-0">
+                  <div className="relative min-w-0 lg:w-[30%] lg:max-w-md lg:shrink-0"
+                    onBlur={event => { if (!event.currentTarget.contains(event.relatedTarget)) setStockSearchOpen(false) }}>
                     <input
                       type="search"
                       value={stockQuery}
-                      onChange={(event) => setStockQuery(event.target.value)}
+                      onChange={event => changeStockQuery(event.target.value)}
+                      onFocus={() => setStockSearchOpen(!!stockKeyword)}
+                      onKeyDown={event => {
+                        if (event.key === 'Escape' && stockSearchOpen) {
+                          event.preventDefault()
+                          setStockSearchOpen(false)
+                        }
+                      }}
                       placeholder="输入股票名称或代码，例如：贵州茅台 / 600519"
-                      className="h-9 w-full rounded-lg border border-slate-300 bg-white px-3 text-sm outline-none transition focus:border-slate-500 focus:ring-2 focus:ring-slate-200 dark:border-slate-700 dark:bg-slate-900 dark:focus:border-slate-500 dark:focus:ring-slate-800"
+                      className="h-9 w-full rounded-lg border border-slate-300 bg-white py-0 pl-3 pr-9 text-sm outline-none transition focus:border-slate-500 focus:ring-2 focus:ring-slate-200 dark:border-slate-700 dark:bg-slate-900 dark:focus:border-slate-500 dark:focus:ring-slate-800 [&::-webkit-search-cancel-button]:appearance-none"
                       aria-label="搜索股票名称或代码"
                     />
-                    {stockQuery.trim() && (
+                    {stockQuery && <button type="button" aria-label="清空股票搜索" onClick={() => changeStockQuery('')}
+                      className="absolute right-1 top-1 cursor-pointer rounded p-1.5 hover:bg-slate-100 dark:hover:bg-slate-800"><X size={15} /></button>}
+                    {stockSearchOpen && stockKeyword && (
                       <div className="absolute left-0 right-0 top-11 z-30 max-h-72 overflow-y-auto rounded-xl border border-slate-200 bg-white p-1 shadow-xl dark:border-slate-700 dark:bg-slate-900">
                         {stockSearching && (
                           <div className="flex items-center justify-center px-3 py-4 text-xs text-slate-500">
@@ -2023,10 +2097,12 @@ export default function SectorFlowPage() {
                     </div>
                   )}
                   <div className="flex min-w-0 flex-1 items-start gap-2" role="group" aria-label="自选股">
-                    <span className="shrink-0 py-2 text-xs font-medium text-slate-600 dark:text-slate-300">自选股</span>
-                    {stockWatchlist?.length ? (
+                    <span className="shrink-0 py-2 text-xs font-medium text-slate-600 dark:text-slate-300">
+                      {stockKeyword ? `自选股 ${matchedStocks?.length ?? 0} / ${stockWatchlist?.length ?? 0}` : '自选股'}
+                    </span>
+                    {matchedStocks?.length ? (
                       <ul className="m-0 flex max-h-24 min-w-0 flex-wrap items-start gap-2 overflow-y-auto p-0.5">
-                        {stockWatchlist.map((stock) => {
+                        {matchedStocks.map((stock) => {
                           const active = stock.quote_id === selectedStock?.quote_id
                           const itemColors = active
                             ? 'border-sky-400 bg-sky-50 text-sky-950 dark:border-sky-500 dark:bg-sky-950 dark:text-sky-100'
@@ -2059,7 +2135,9 @@ export default function SectorFlowPage() {
                         })}
                       </ul>
                     ) : (
-                      <span className="py-2 text-xs text-slate-600 dark:text-slate-400">查到股票后，点「加自选」</span>
+                      <span className="py-2 text-xs text-slate-600 dark:text-slate-400">
+                        {stockWatchlist?.length && stockKeyword ? '没有匹配的自选股' : '查到股票后，点「加自选」'}
+                      </span>
                     )}
                   </div>
                 </div>

@@ -20,6 +20,7 @@ type Props = {
   playbackEnded?: boolean
   latest: { sector_code: string; main_net: number }[]
   codes: Set<string>
+  matchedCodes: Set<string>
   flashing: Set<string>
 }
 
@@ -165,7 +166,7 @@ function IntervalInfo({ line, event, settings, detailed }: {
   )
 }
 
-export function MainFlowChart({ active, series, latest, codes, flashing, remove, playbackTime, playbackEnded }: Props) {
+export function MainFlowChart({ active, series, latest, codes, matchedCodes, flashing, remove, playbackTime, playbackEnded }: Props) {
   const container = useRef<HTMLDivElement>(null)
   const [chart, setChart] = useState<ECharts>()
   const [{ width, height }, setSize] = useState({ width: 0, height: 0 })
@@ -210,22 +211,23 @@ export function MainFlowChart({ active, series, latest, codes, flashing, remove,
     }).sort((a, b) => b.latest - a.latest)
   }, [active, playbackTime, series, codes, latest, settings, asOf])
 
+  const groupPins = useMemo(() => pins.filter(code => codes.has(code)), [pins, codes])
+  const selected = useMemo(() => groupPins.flatMap(code => sectors.find(s => s.code === code) ?? []), [groupPins, sectors])
+  const filtered = onlyPins && groupPins.length > 0
+  const matched = useMemo(() => sectors.filter(s => matchedCodes.has(s.code)), [sectors, matchedCodes])
   const counts = useMemo(() => {
-    const all = sectors.flatMap(s => s.anomalies)
+    const all = matched.flatMap(s => s.anomalies)
     const incoming = all.filter(a => a.change > 0).length
     return { incoming, outgoing: all.length - incoming }
-  }, [sectors])
-
-  const selected = useMemo(() => pins.flatMap(code => sectors.find(s => s.code === code) ?? []), [pins, sectors])
-  const filtered = onlyPins && selected.length > 0
+  }, [matched])
   const visible = useMemo(() => {
-    const scope = filtered ? sectors.filter(s => pins.includes(s.code)) : sectors
+    const scope = filtered ? matched.filter(s => groupPins.includes(s.code)) : matched
     if (!settings.enabled) return scope
     const marked = direction === 'all' ? scope : scope.map(s => ({
       ...s, anomalies: s.anomalies.filter(a => matchesDirection(a, direction)),
     }))
     return onlyEvents ? marked.filter(s => s.anomalies.length) : marked
-  }, [filtered, sectors, pins, settings.enabled, direction, onlyEvents])
+  }, [filtered, matched, groupPins, settings.enabled, direction, onlyEvents])
   const hasLines = visible.length > 0
   const { lines, grid, right, bottom, compact, duration, option } = useMemo(
     () => makePlot(visible, width, height), [visible, width, height],
@@ -273,14 +275,15 @@ export function MainFlowChart({ active, series, latest, codes, flashing, remove,
 
   function toggle(code: string) {
     dismiss()
-    const next = selected.map(s => s.code)
-    if (next.includes(code)) {
-      setPins(next.filter(id => id !== code))
-      if (next.length === 1) setOnlyPins(false)
-    } else if (next.length < maxPins) {
-      setPins([...next, code])
+    if (groupPins.includes(code)) {
+      setPins(groupPins.filter(id => id !== code))
+      if (groupPins.length === 1) setOnlyPins(false)
+    } else if (groupPins.length < maxPins) {
+      setPins([...groupPins, code])
     }
   }
+
+  useEffect(() => { dismiss() }, [matchedCodes])
 
   useEffect(() => {
     if (!active) return
@@ -350,7 +353,7 @@ export function MainFlowChart({ active, series, latest, codes, flashing, remove,
   const comparing = pinnedVisible && !menu
   const dense = !!menu || (!comparing && readings.length > 1)
   const panelWidth = Math.min(304, width - 16)
-  const atLimit = selected.length >= maxPins
+  const atLimit = groupPins.length >= maxPins
 
   return (
     <>
@@ -390,12 +393,12 @@ export function MainFlowChart({ active, series, latest, codes, flashing, remove,
           )}
         </div>
       )}
-      {!!sectors.length && !hasLines && (
+      {!!matched.length && !hasLines && (
         <div className="py-14 text-center text-sm text-slate-500">
-          当前范围内暂无匹配的异动
+          {matchedCodes !== codes && filtered ? '没有同时满足搜索和图表筛选条件的板块' : '当前范围内暂无匹配的异动'}
           <button className={action + ' text-sky-700 dark:text-sky-300'} onClick={() => {
             setDirection('all'); setOnlyEvents(false); setOnlyPins(false)
-          }}>查看全部板块</button>
+          }}>{matchedCodes === codes ? '查看全部板块' : '取消图表筛选'}</button>
         </div>
       )}
       <div hidden={!hasLines} className="relative h-[480px] w-full sm:h-[620px] lg:h-[660px]"

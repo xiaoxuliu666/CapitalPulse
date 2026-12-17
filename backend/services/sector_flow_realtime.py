@@ -1044,8 +1044,13 @@ class SectorFlowRealtimeService:
             "status": self.status_data(),
         }
 
-    def detail_history_data(self, trade_date: date, page: int, watchlist: bool = False) -> dict[str, Any]:
+    def detail_history_data(
+        self, trade_date: date, page: int, watchlist: bool = False,
+        sector_codes: set[str] | None = None,
+    ) -> dict[str, Any]:
         selection = self._active_selection(trade_date) if watchlist else self._load_selection(trade_date)
+        if sector_codes is not None:
+            selection = [sector for sector in selection if sector["code"] in sector_codes]
         total_items = len(selection)
         total_pages = (total_items + DETAIL_PAGE_SIZE - 1) // DETAIL_PAGE_SIZE
         start = (page - 1) * DETAIL_PAGE_SIZE
@@ -1257,9 +1262,10 @@ class SectorFlowRealtimeService:
         days: int = 30,
         now: datetime | None = None,
         page: int | None = None,
+        sector_codes: set[str] | None = None,
     ) -> dict[str, Any]:
         async with self._daily_history_lock:
-            return await self._daily_history_data(trade_date, top, days, now, page)
+            return await self._daily_history_data(trade_date, top, days, now, page, sector_codes)
 
     async def _daily_history_data(
         self,
@@ -1268,6 +1274,7 @@ class SectorFlowRealtimeService:
         days: int,
         now: datetime | None,
         page: int | None,
+        sector_codes: set[str] | None,
     ) -> dict[str, Any]:
         current_time = now or datetime.now(CST)
         row = self.connection.execute(
@@ -1279,6 +1286,8 @@ class SectorFlowRealtimeService:
             full_selection = self._active_selection(trade_date)
         else:
             full_selection = self._load_selection(selection_date)[:top] if selection_date else []
+        if sector_codes is not None:
+            full_selection = [sector for sector in full_selection if sector["code"] in sector_codes]
         total_items = len(full_selection)
         total_pages = max(1, (total_items + DETAIL_PAGE_SIZE - 1) // DETAIL_PAGE_SIZE)
         selection = full_selection

@@ -35,6 +35,7 @@ async def get_sector_flow_detail_history(
     watchlist: bool = False,
     trade_date: date | None = Query(None, description="CST trade date"),
     page: int = Query(1, ge=1, description="Six-sector detail page"),
+    sector_codes: str | None = Query(None, max_length=4096, description="Comma-separated codes in the selection"),
 ):
     if not sector_flow_service.enabled:
         return {"code": 503, "msg": "sector-flow collector is disabled", "data": None}
@@ -44,7 +45,9 @@ async def get_sector_flow_detail_history(
     return {
         "code": 200,
         "msg": "success",
-        "data": sector_flow_service.detail_history_data(target, page, watchlist),
+        "data": sector_flow_service.detail_history_data(
+            target, page, watchlist, None if sector_codes is None else set(sector_codes.split(","))
+        ),
     }
 
 
@@ -55,6 +58,7 @@ async def get_sector_flow_daily_history(
     top: int = Query(30, description="Fixed market-cap ranks to return"),
     days: int = Query(30, description="Daily trading records to return"),
     page: int = Query(1, ge=1, description="Six-sector daily history page"),
+    sector_codes: str | None = Query(None, max_length=4096, description="Comma-separated codes in the selection"),
 ):
     if top != 30 or days != 30:
         return {"code": 400, "msg": "top and days must both be 30", "data": None}
@@ -68,6 +72,7 @@ async def get_sector_flow_daily_history(
         None if watchlist else top,
         days,
         page=page,
+        sector_codes=None if sector_codes is None else set(sector_codes.split(",")),
     )
     if not data["series"] and watchlist and sector_flow_service.watch.catalog:
         return {"code": 200, "msg": "success", "data": data}

@@ -230,6 +230,11 @@ class SectorFlowDatabaseTests(unittest.IsolatedAsyncioTestCase):
             [series["rank"] for series in last_page["series"]],
             list(range(25, 31)),
         )
+        filtered = self.service.detail_history_data(trade_date, 1, sector_codes={"BK0030", "BK0007", "UNKNOWN"})
+        self.assertEqual(filtered["total_items"], 2)
+        self.assertEqual(filtered["total_pages"], 1)
+        self.assertEqual([s["sector_code"] for s in filtered["series"]], ["BK0007", "BK0030"])
+        self.assertEqual(filtered["series"][0]["points"], second_page["series"][0]["points"])
 
     async def test_daily_history_uses_latest_selection_and_daily_upstream(self):
         selection_date = date(2026, 7, 27)
@@ -301,8 +306,15 @@ class SectorFlowDatabaseTests(unittest.IsolatedAsyncioTestCase):
                 selection_date,
                 page=2,
             )
+            self.assertEqual(fetch.await_count, 6)
+            fetch.reset_mock()
+            filtered = await self.service.daily_history_data(
+                selection_date,
+                page=1,
+                sector_codes={"BK0027", "UNKNOWN"},
+            )
+            self.assertEqual(fetch.await_count, 1)
 
-        self.assertEqual(fetch.await_count, 6)
         self.assertEqual(result["page"], 2)
         self.assertEqual(result["page_size"], 6)
         self.assertEqual(result["total_items"], 30)
@@ -311,6 +323,9 @@ class SectorFlowDatabaseTests(unittest.IsolatedAsyncioTestCase):
             [series["sector_code"] for series in result["series"]],
             [f"BK{index:04d}" for index in range(7, 13)],
         )
+        self.assertEqual(filtered["total_items"], 1)
+        self.assertEqual(filtered["total_pages"], 1)
+        self.assertEqual([s["sector_code"] for s in filtered["series"]], ["BK0027"])
 
     async def test_daily_history_retries_only_failed_sectors(self):
         selection_date = date(2026, 7, 27)
